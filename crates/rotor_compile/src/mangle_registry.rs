@@ -135,10 +135,28 @@ pub fn render_report(analysis: &rotor_transformer::MangleAnalysis) -> String {
 		})
 		.collect();
 
+	/*
+	 * Names the allowlist and the analysis disagree about, so `pnpm mangle:registry` can report
+	 * them without a failed build having produced the file. The build fails on a non-empty list;
+	 * this is the same information, one step earlier.
+	 */
+	let allowlist_conflicts: Vec<serde_json::Value> = analysis
+		.allowlist_conflicts()
+		.values()
+		.map(|conflict| {
+			serde_json::json!({
+				"name": conflict.name,
+				"reason": conflict.reason.as_str(),
+				"sites": conflict.sites,
+			})
+		})
+		.collect();
+
 	let report = serde_json::json!({
 		"candidates": candidates,
 		"exemptions": exemptions,
 		"wideExemptions": wide_exemptions,
+		"allowlistConflicts": allowlist_conflicts,
 	});
 
 	serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())

@@ -618,3 +618,121 @@ fn a_type_argument_to_a_new_expression_does_not_exempt() {
 		);
 	});
 }
+
+/// A record read through a key the analysis cannot resolve, next to a name it can.
+///
+/// `total` is the shape the fail-closed check exists for: `summary[field]` can land on any member,
+/// so the analysis cannot prove it sees every access. `label` sits on a *different* type that
+/// nothing indexes, which is what makes it provable — and it matters that they are separate
+/// types: a dynamic key exempts every declared member of the type it indexes, so a member of
+/// `Summary` could never be the provable case, however it is read.
+const UNRESOLVABLE_ACCESS_SOURCE: &str = r#"
+interface Summary {
+	readonly total: number;
+}
+
+interface Heading {
+	readonly label: string;
+}
+
+export function readTotal(summary: Summary, field: string): number {
+	return summary[field] as number;
+}
+
+export function readLabel(view: Heading): string {
+	return view.label;
+}
+"#;
+
+#[test]
+fn an_allowlisted_name_the_analysis_cannot_prove_is_a_conflict() {
+	/*
+	 * Both answers are individually reasonable and they contradict each other. The registry says an
+	 * author reviewed `total` and it must keep its spelling; the analysis says it cannot see every
+	 * access. Exempting either way keeps the name readable, so this is not a correctness failure —
+	 * it is the one case where an allowlist entry silently becomes a claim nobody verified. The
+	 * build must refuse it; see `apply_property_mangling`.
+	 */
+	with_declarations(NESTED_INSTANCE_TREE, UNRESOLVABLE_ACCESS_SOURCE, |program| {
+		let mut allowlist = BTreeSet::new();
+		allowlist.insert("total".to_owned());
+
+		let analysis = crate::analyze(program, &allowlist);
+
+		let conflict = analysis
+			.allowlist_conflicts()
+			.get("total")
+			.expect("an allowlisted name reached by an unresolvable access must be a conflict");
+
+		assert_eq!(
+			conflict.reason.as_str(),
+			"dynamic access",
+			"the conflict records why the analysis reached the name"
+		);
+		assert!(
+			!conflict.sites.is_empty(),
+			"the conflict points at the site that reached it, or it cannot be acted on: {conflict:?}"
+		);
+		assert!(
+			!analysis.is_mangled("total"),
+			"the exemption still wins, so the build is correct even while it fails"
+		);
+	});
+}
+
+#[test]
+fn an_allowlisted_name_the_analysis_proves_needs_no_conflict() {
+	/*
+	 * The check must be about the intersection, not about allowlisting. `label` is allowlisted and
+	 * the analysis agrees it may stay readable — but for a reason the entry does not address and
+	 * does not need to. A redundant entry costs coverage; it does not contradict anything.
+	 */
+	with_declarations(NESTED_INSTANCE_TREE, UNRESOLVABLE_ACCESS_SOURCE, |program| {
+		let mut allowlist = BTreeSet::new();
+		allowlist.insert("label".to_owned());
+
+		let analysis = crate::analyze(program, &allowlist);
+
+		assert!(
+			analysis.allowlist_conflicts().is_empty(),
+			"a name the analysis can rewrite is not a conflict: {:?}",
+			analysis.allowlist_conflicts()
+		);
+		assert_eq!(
+			analysis
+				.exemptions()
+				.get("label")
+				.map(|reason| reason.as_str()),
+			Some("allowlisted"),
+			"the report still shows the authored reason, which is the more specific statement"
+		);
+	});
+}
+
+#[test]
+fn the_conflict_is_recorded_because_the_allowlist_overwrites_the_reason() {
+	/*
+	 * The ordering this depends on is easy to get wrong and leaves no trace if it is. Build applies
+	 * the allowlist with `insert`, so reading the exemption map afterwards shows `allowlisted` for
+	 * every entry — including ones the walk had already exempted for a reason of its own. That is
+	 * why the conflict has to be recorded during the walk. This asserts the overwrite is what the
+	 * report shows, so a future refactor that drops the recording fails here rather than silently
+	 * reporting nothing.
+	 */
+	with_declarations(NESTED_INSTANCE_TREE, UNRESOLVABLE_ACCESS_SOURCE, |program| {
+		let mut allowlist = BTreeSet::new();
+		allowlist.insert("total".to_owned());
+
+		let analysis = crate::analyze(program, &allowlist);
+
+		assert_eq!(
+			analysis.exemptions().get("total").map(|reason| reason.as_str()),
+			Some("allowlisted"),
+			"the map alone cannot distinguish `reviewed` from `reviewed and also dynamic`"
+		);
+		assert!(
+			analysis.allowlist_conflicts().contains_key("total"),
+			"so the conflict has to be kept separately"
+		);
+	});
+}

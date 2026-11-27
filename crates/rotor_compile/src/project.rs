@@ -967,11 +967,47 @@ pub(crate) fn apply_property_mangling(
 	}
 
 	/*
-	 * No fail-closed branch: an access this pass cannot rewrite exempts the members it could reach
-	 * instead of disabling the whole compilation. That is both narrower and safer — the exemption
-	 * direction cannot break a call site, while blocking would ship an unmangled bundle for a
-	 * program whose only dynamic access is a `Record` assertion.
+	 * Fail closed on a name the allowlist and the analysis disagree about (spec §4).
+	 *
+	 * An allowlist entry says "an author reviewed this name and it must keep its spelling". The
+	 * analysis reaching the same name through an access it cannot resolve says "I cannot prove
+	 * every site that reaches this name". Exempting either way keeps the name readable, so the
+	 * build would still be *correct* — which is exactly why silence is the danger: the registry
+	 * then carries an entry that reads as an understood decision while the code has an access
+	 * nobody accounted for. The next person to "tidy" the entry, or to narrow it because the
+	 * original reason no longer applies, would be removing the only thing holding the name still.
+	 *
+	 * Deliberately *not* a blanket block on dynamic access. That would fail on any program with a
+	 * `Record`-shaped assertion, which is a legitimate design and a much larger blast radius than
+	 * this check. What is checked is the intersection: a reviewed exemption that the analysis
+	 * cannot reproduce.
 	 */
+	if !analysis.allowlist_conflicts().is_empty() {
+		let mut message = String::from(
+			"property mangling: the registry's `exemptions` list and the analysis disagree about \
+			 these names:\n",
+		);
+		for conflict in analysis.allowlist_conflicts().values() {
+			message.push_str(&format!(
+				"  `{}` is allowlisted, but an access the analysis cannot resolve also exempts it as \
+				 `{}`",
+				conflict.name,
+				conflict.reason.as_str(),
+			));
+			if !conflict.sites.is_empty() {
+				message.push_str(&format!(" ({})", conflict.sites.join(", ")));
+			}
+			message.push('\n');
+		}
+		message.push_str(
+			"Every entry here is exempt either way, so nothing is at risk of being renamed. Resolve \
+			 it in one of two ways: drop the allowlist entry if the analysis now proves the name \
+			 safe, or state in the entry why that access is expected — the two answers must agree \
+			 before the registry can carry one.",
+		);
+
+		return Err(Failure::bare(Error::message(message)));
+	}
 
 	/*
 	 * The registry's `properties` is the committed map; the analysis says which names are

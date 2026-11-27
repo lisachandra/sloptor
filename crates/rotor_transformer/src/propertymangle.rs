@@ -16,9 +16,15 @@
 //!   `packages/@lisachandra`, `packages/@internal`). Those bytes are not rewritten, so renaming
 //!   our side of the call would break it.
 //! - **Reached through an unresolvable dynamic access.** One `obj[key]` with a non-literal key
-//!   means the program can reach *any* property, so nothing is safe to rename. This fails closed
-//!   by disabling mangling for the whole compilation rather than guessing.
+//!   means the program can reach *any* member of that value, so the members it could reach are
+//!   exempted rather than the whole compilation. That is the safe direction — a wrong exemption
+//!   only leaves a name readable, while a wrong rename breaks the game — and it is why blocking
+//!   on dynamic access would be too broad: a single `Record` assertion would ship an unmangled
+//!   bundle.
 //! - **Named in the published registry's `exemptions` list**, the audited allowlist (#837).
+//!
+//! The one case that *does* fail the build is the two disagreeing: a name the allowlist excuses
+//! and the analysis also has to exempt for an unresolvable access. See [`AllowlistConflict`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,6 +61,23 @@ pub enum ExemptionReason {
 	/// macro inside that callable may have reflected over the type and baked its member names
 	/// into its own output as data.
 	MacroTypeArgument,
+}
+
+impl ExemptionReason {
+	/// Whether this reason is the analysis saying "I cannot prove every site that reaches this
+	/// name", as opposed to "this name is provably not mine to rename".
+	///
+	/// Only the former can contradict an allowlist entry. Being exported, a foreign declaration or
+	/// a string literal are stable facts about where a name lives; a dynamic access is a claim
+	/// about what the pass could not see, which an author's allowlist entry is precisely the kind
+	/// of evidence that may resolve.
+	#[must_use]
+	pub const fn resolves_dynamic_access(self) -> bool {
+		matches!(
+			self,
+			Self::DynamicAccess | Self::StringIndexed | Self::Unresolved
+		)
+	}
 }
 
 impl ExemptionReason {
@@ -97,6 +120,24 @@ pub struct WideExemption {
 	pub site: String,
 }
 
+/// An allowlisted name the analysis *also* had to exempt for an unresolvable access.
+///
+/// The two answers contradict each other. The allowlist says "an author reviewed this name and it
+/// must stay readable"; the unresolvable access says "I cannot prove every site that reaches this
+/// name, so renaming is unsafe". Either the allowlist entry is stale — the name is no longer the
+/// hard case it was added for — or an access the author did not know about appeared. Both are
+/// worth stopping the build over, because the next reader of the registry takes the entry as a
+/// statement that the reason is understood.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct AllowlistConflict {
+	/// The name that is both allowlisted and reached by an unresolvable access.
+	pub name: String,
+	/// The reason the analysis reached, which the allowlist cannot resolve.
+	pub reason: ExemptionReason,
+	/// The sites that reached it, as `file:offset`. Capped by [`MAX_DECLARATION_SITES`].
+	pub sites: Vec<String>,
+}
+
 /// The property-mangling analysis for one compilation.
 #[derive(Debug, Default)]
 pub struct MangleAnalysis {
@@ -106,6 +147,12 @@ pub struct MangleAnalysis {
 	exempt: BTreeMap<String, ExemptionReason>,
 	/// Dynamic-access sites that exempted more than [`WIDE_EXEMPTION_THRESHOLD`] names.
 	wide_exemptions: Vec<WideExemption>,
+	/// The registry's audited allowlist, kept so an exemption can be checked against it as the
+	/// walk reaches it. See [`AllowlistConflict`].
+	allowlist: BTreeSet<String>,
+	/// Allowlisted names the analysis also exempted for an unresolvable access. A non-empty list
+	/// is a build failure; see [`MangleAnalysis::allowlist_conflicts`].
+	conflicts: BTreeMap<String, AllowlistConflict>,
 }
 
 impl MangleAnalysis {
@@ -117,6 +164,14 @@ impl MangleAnalysis {
 	pub fn build(program: &'static Program, allowlist: &BTreeSet<String>) -> Self {
 		let mut analysis = Self::default();
 		let context = Context::default();
+
+		/*
+		 * The allowlist is recorded before the walk, not applied after it, because the walk is
+		 * where a name it also reaches is discovered. See
+		 * [`MangleAnalysis::record_exemption`]: applying it afterwards with `insert` would
+		 * overwrite the inferred reason and leave nothing to compare against.
+		 */
+		analysis.allowlist = allowlist.clone();
 
 		for &source_file in program.source_files() {
 			let file_name = source_file.file_name().to_owned();
@@ -144,6 +199,14 @@ impl MangleAnalysis {
 			walk(&mut analysis, &mut checker, source_file.as_node(), &file_name);
 		}
 
+		/*
+		 * The allowlist is stated last, so its reason is the one the report shows: it is the most
+		 * specific fact available ("an author reviewed this name"), and it is the reason a reader
+		 * needs in order to find the entry rather than the inference that rediscovered it.
+		 *
+		 * The overwrite is safe precisely because the conflict was already recorded during the
+		 * walk, where the inferred reason was still visible.
+		 */
 		for name in allowlist {
 			analysis.exempt.insert(name.clone(), ExemptionReason::Allowlisted);
 		}
@@ -223,6 +286,19 @@ impl MangleAnalysis {
 		&self.exempt
 	}
 
+	/// Allowlisted names the analysis also exempted for an unresolvable access, by name.
+	///
+	/// Non-empty must fail the build. An allowlist entry whose reason the pass cannot reproduce is
+	/// a statement nobody can check: it says the name is safe to leave readable *because* of the
+	/// entry, while the inference says it is unsafe to rename *for a reason the entry does not
+	/// address*. Exempting either way means the name stays readable and the build is correct, which
+	/// is why this is a review gate rather than a correctness one — silence is the problem, not
+	/// the exemption.
+	#[must_use]
+	pub const fn allowlist_conflicts(&self) -> &BTreeMap<String, AllowlistConflict> {
+		&self.conflicts
+	}
+
 	/// Dynamic-access sites that exempted more than [`WIDE_EXEMPTION_THRESHOLD`] names, widest
 	/// first.
 	///
@@ -263,6 +339,42 @@ impl MangleAnalysis {
 		}
 	}
 
+	/// Records one inferred exemption, and a conflict when the name is also allowlisted.
+	///
+	/// Every inference goes through here rather than writing `self.exempt` directly, so the
+	/// allowlist collision is noticed at the site that caused it. Doing it afterwards is not
+	/// possible: [`MangleAnalysis::build`] applies the allowlist with `insert`, which overwrites
+	/// whatever the walk found, so the map afterwards cannot say whether the name was also
+	/// reached. That is why the original `or_insert` calls reported `templateChildren` as
+	/// `allowlisted` and hid the fact that it is reached through prebuilt Luau.
+	///
+	/// Only the reasons that mean "an access I cannot resolve" are conflicts. Being allowlisted
+	/// *and* exported, or allowlisted *and* mentioned in a string literal, is not a contradiction:
+	/// the allowlist and the inference agree the name must stay readable, and the allowlist is
+	/// simply the more specific statement — that is the dead-weight case the registry test already
+	/// rejects, and it costs coverage, not correctness.
+	fn record_exemption(&mut self, name: &str, reason: ExemptionReason, site: Option<&str>) {
+		if reason.resolves_dynamic_access() && self.allowlist.contains(name) {
+			let conflict = self
+				.conflicts
+				.entry(name.to_owned())
+				.or_insert_with(|| AllowlistConflict {
+					name: name.to_owned(),
+					reason,
+					sites: Vec::new(),
+				});
+
+			if let Some(site) = site
+				&& conflict.sites.len() < MAX_DECLARATION_SITES
+				&& !conflict.sites.iter().any(|known| known == site)
+			{
+				conflict.sites.push(site.to_owned());
+			}
+		}
+
+		self.exempt.entry(name.to_owned()).or_insert(reason);
+	}
+
 	/// Exempts every declared member of the type of `expression`.
 	///
 	/// Used when a key cannot be rewritten: the access still reads the *original* spelling at
@@ -280,8 +392,7 @@ impl MangleAnalysis {
 		checker: &mut TypeChecker<'_>,
 		reason: ExemptionReason,
 		site: String,
-	) {
-		let mut members = self.named_members_of(expression, checker);
+	) {		let mut members = self.named_members_of(expression, checker);
 		if members.is_empty() {
 			/*
 			 * Look through parentheses and assertions to the value itself. `(table as Record<..>)[k]`
@@ -306,8 +417,8 @@ impl MangleAnalysis {
 			.filter(|name| !self.exempt.contains_key(*name) && self.mangled.contains_key(*name))
 			.count();
 
-		for name in members {
-			self.exempt.entry(name).or_insert(reason);
+		for name in &members {
+			self.record_exemption(name, reason, Some(&site));
 		}
 
 		if newly_exempt >= WIDE_EXEMPTION_THRESHOLD {
@@ -366,7 +477,13 @@ impl MangleAnalysis {
 	/// `{ ...draft, profiles: { ...draft.profiles, [activeProfile]: x } }` writes a member whose
 	/// name is only known at runtime, so the literal keeps that spelling and every other member it
 	/// declares has to as well. The literal's own contextual type is what says which those are.
-	fn exempt_containing_members(&mut self, node: P<Node>, checker: &mut TypeChecker<'_>, reason: ExemptionReason) {
+	fn exempt_containing_members(
+		&mut self,
+		node: P<Node>,
+		checker: &mut TypeChecker<'_>,
+		reason: ExemptionReason,
+		site: String,
+	) {
 		let mut current = node.parent();
 		while let Some(ancestor) = current {
 			if tsast::is_object_literal_expression(ancestor) {
@@ -383,7 +500,7 @@ impl MangleAnalysis {
 						continue;
 					}
 
-					self.exempt.entry(symbol.name().to_owned()).or_insert(reason);
+					self.record_exemption(symbol.name(), reason, Some(&site));
 				}
 
 				return;
@@ -436,10 +553,7 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 			 * lands here — the package's type is a bare `Object`, so nothing resolves. Treating it
 			 * as ours renamed a foreign member, and every other caller of that package read nil.
 			 */
-			analysis
-				.exempt
-				.entry(name.to_owned())
-				.or_insert(ExemptionReason::Unresolved);
+			analysis.record_exemption(name, ExemptionReason::Unresolved, Some(&site()));
 			return;
 		}
 
@@ -483,7 +597,7 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 			 * This is why `record_site` cannot simply take every spelling it sees. The pass is
 			 * allowed to rename a property only when every access to it is one it can rewrite.
 			 */
-			analysis.exempt.entry(literal).or_insert(ExemptionReason::StringIndexed);
+			analysis.record_exemption(&literal, ExemptionReason::StringIndexed, Some(&site()));
 		} else if is_numeric_key(key, checker) {
 			/*
 			 * Numbers and strings are different key types in Luau, so `a[0]` and `a[index]` can
@@ -499,7 +613,7 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 			 * names instead, exactly as for a fully dynamic key.
 			 */
 			for name in keys {
-				analysis.exempt.entry(name).or_insert(ExemptionReason::DynamicAccess);
+				analysis.record_exemption(&name, ExemptionReason::DynamicAccess, Some(&site()));
 			}
 		} else {
 			/*
@@ -565,7 +679,12 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 				Some(LiteralValue::Number(_) | LiteralValue::String(_) | LiteralValue::Boolean(_))
 			);
 			if !constant {
-				analysis.exempt_containing_members(node, checker, ExemptionReason::DynamicAccess);
+				analysis.exempt_containing_members(
+					node,
+					checker,
+					ExemptionReason::DynamicAccess,
+					site(),
+				);
 			}
 
 			return;
@@ -587,7 +706,7 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 		 */
 		if name_node.kind() == Kind::StringLiteral {
 			if let Some(literal) = string_literal_text(name_node) {
-				analysis.exempt.entry(literal).or_insert(ExemptionReason::StringIndexed);
+				analysis.record_exemption(&literal, ExemptionReason::StringIndexed, Some(&site()));
 			}
 
 			return;
