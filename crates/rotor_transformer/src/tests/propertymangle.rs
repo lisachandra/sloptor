@@ -758,3 +758,73 @@ fn the_conflict_is_recorded_because_the_allowlist_overwrites_the_reason() {
 		);
 	});
 }
+
+/// A member marked `@public`, a member whose interface is marked, and an unmarked sibling.
+///
+/// Spec §1's authoring escape hatch, both forms it documents: the marker on the declaration and the
+/// marker on the containing interface.
+const PUBLIC_MARKER_SOURCE: &str = r#"
+interface TelemetryProjection {
+	/** @public */
+	readonly dashboardKey: string;
+	readonly internalOnly: number;
+}
+
+/** @public */
+interface ExternalReport {
+	readonly reportedField: number;
+}
+
+export function read(projection: TelemetryProjection, report: ExternalReport): number {
+	return projection.dashboardKey.length + projection.internalOnly + report.reportedField;
+}
+"#;
+
+#[test]
+fn an_at_public_marker_exempts_the_declaration() {
+	with_declarations(NESTED_INSTANCE_TREE, PUBLIC_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert_eq!(
+			analysis
+				.exemptions()
+				.get("dashboardKey")
+				.map(|reason| reason.as_str()),
+			Some("public marker"),
+			"a member marked @public keeps its spelling"
+		);
+		assert!(!analysis.is_mangled("dashboardKey"));
+	});
+}
+
+#[test]
+fn an_at_public_marker_on_the_interface_exempts_its_members() {
+	with_declarations(NESTED_INSTANCE_TREE, PUBLIC_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert_eq!(
+			analysis
+				.exemptions()
+				.get("reportedField")
+				.map(|reason| reason.as_str()),
+			Some("public marker"),
+			"a member of a @public interface keeps its spelling without repeating the marker"
+		);
+	});
+}
+
+#[test]
+fn an_unmarked_sibling_still_mangles() {
+	/*
+	 * The marker has to be narrow, or the rule becomes "every interface with one public field is
+	 * readable" — which would be the opt-in scheme §1 rejected.
+	 */
+	with_declarations(NESTED_INSTANCE_TREE, PUBLIC_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert!(
+			analysis.is_mangled("internalOnly"),
+			"a member with no marker and no marked interface is still a candidate"
+		);
+	});
+}

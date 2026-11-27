@@ -40,6 +40,9 @@ use crate::prelude::*;
 pub enum ExemptionReason {
 	/// Named in the registry's audited `exemptions` list (#837).
 	Allowlisted,
+	/// Marked `/** @public */`, on the declaration or on its containing interface: an author
+	/// stating that the name leaves this program.
+	PublicMarker,
 	/// Exported from a module, so its spelling is part of that module's seam.
 	Exported,
 	/// A member of an `enum`: a value read, not a key.
@@ -86,6 +89,7 @@ impl ExemptionReason {
 	pub const fn as_str(self) -> &'static str {
 		match self {
 			Self::Allowlisted => "allowlisted",
+			Self::PublicMarker => "public marker",
 			Self::Exported => "exported",
 			Self::EnumMember => "enum member",
 			Self::ForeignDeclaration => "foreign declaration",
@@ -735,6 +739,27 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 		 * A declared member keeps the spelling its declaration has, so the declaration's file is
 		 * what decides: ours may be renamed, a package's may not.
 		 */
+		/*
+		 * An `@public` marker on the declaration keeps the name's spelling.
+		 *
+		 * Spec §1's one authoring escape hatch: a member whose name is part of a seam that leaves
+		 * this program — a key another tool reads, a field a dashboard queries, a shape a support
+		 * engineer types into a console. The analysis cannot derive those, so the author says so,
+		 * and the marker is greppable, which is the point: it is a decision someone can review.
+		 *
+		 * Checked before the foreign-declaration branch because a marker on *our* interface is the
+		 * only case that can apply — a foreign declaration already wins on its own rule, and it is
+		 * the stronger reason.
+		 */
+		if has_public_marker(node) || containing_interface_is_public(node) {
+			analysis
+				.exempt
+				.entry(name_node.text().to_owned())
+				.or_insert(ExemptionReason::PublicMarker);
+
+			return;
+		}
+
 		if tsast::is_property_assignment(node) && is_foreign_declaration(name_node, checker) {
 			analysis
 				.exempt
@@ -1201,9 +1226,49 @@ fn is_macro_callable(callee: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
 /// function, because a static macro method's symbol is declared by the method but its calling
 /// convention is the class's.
 fn has_macro_metadata(declaration: P<Node>) -> bool {
+	jsdoc_flag(declaration, "metadata", "macro")
+}
+
+/// Whether `declaration` carries a bare `/** @<name> */` tag.
+///
+/// The tag has no comment text, so it is matched by name rather than by parsing flags: `@public`
+/// is the whole tag, unlike `@metadata macro` where the flag lives in the comment body.
+fn has_public_marker(declaration: P<Node>) -> bool {
+	for jsdoc in declaration.jsdoc(None) {
+		if jsdoc_tags(*jsdoc)
+			.iter()
+			.any(|tag| tag.tag_name().text() == "public")
+		{
+			return true;
+		}
+	}
+
+	false
+}
+
+/// Whether the nearest enclosing interface declaration carries `/** @public */`.
+///
+/// Spec §1 allows the marker "on the declaration, or an `@public` tag in the containing interface",
+/// so that a whole payload shape can be declared as leaving the program without repeating the
+/// marker on every member.
+fn containing_interface_is_public(node: P<Node>) -> bool {
+	let mut current = node.parent();
+	while let Some(ancestor) = current {
+		if tsast::is_interface_declaration(ancestor) {
+			return has_public_marker(ancestor);
+		}
+
+		current = ancestor.parent();
+	}
+
+	false
+}
+
+/// Whether `declaration` has a `@<tag_name>` JSDoc tag carrying `flag` in its comment body.
+fn jsdoc_flag(declaration: P<Node>, tag_name: &str, flag: &str) -> bool {
 	for jsdoc in declaration.jsdoc(None) {
 		for tag in jsdoc_tags(*jsdoc) {
-			if tag.tag_name().text() != "metadata" {
+			if tag.tag_name().text() != tag_name {
 				continue;
 			}
 
@@ -1211,7 +1276,7 @@ fn has_macro_metadata(declaration: P<Node>) -> bool {
 				let text = rotor_tsrs::scanner::get_text_of_node(*comment);
 				if text
 					.split_whitespace()
-					.any(|field| field.trim_matches(|c| matches!(c, '{' | '}' | '@' | '*' | '/' | ',')) == "macro")
+					.any(|field| field.trim_matches(|c| matches!(c, '{' | '}' | '@' | '*' | '/' | ',')) == flag)
 				{
 					return true;
 				}
