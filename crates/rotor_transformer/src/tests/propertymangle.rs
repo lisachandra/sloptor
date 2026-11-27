@@ -813,9 +813,95 @@ fn an_at_public_marker_on_the_interface_exempts_its_members() {
 	});
 }
 
+/// A document shape that outlives one release.
+///
+/// The three cases a persisted marker has to tell apart: a member marked on its own, a member
+/// carried by a marked interface, and an unmarked member of an unmarked interface that must stay a
+/// candidate. The last one is what stops `@persisted` from becoming an opt-in scheme.
+const PERSISTED_MARKER_SOURCE: &str = r#"
+interface PlayerDocument {
+	/** @persisted */
+	readonly clubTagCache: string;
+	readonly clubId: number;
+}
+
+/** @persisted */
+interface SaveLedger {
+	readonly grantedReceipts: ReadonlyArray<string>;
+}
+
+export function read(document_: PlayerDocument, ledger: SaveLedger): number {
+	return document_.clubTagCache.length + document_.clubId + ledger.grantedReceipts.size();
+}
+"#;
+
 #[test]
-fn an_unmarked_sibling_still_mangles() {
-	/*
+fn an_at_persisted_marker_exempts_the_declaration() {
+	with_declarations(NESTED_INSTANCE_TREE, PERSISTED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert_eq!(
+			analysis
+				.exemptions()
+				.get("clubTagCache")
+				.map(|reason| reason.as_str()),
+			Some("persisted"),
+			"a member marked @persisted keeps its spelling: a saved document already has that key"
+		);
+		assert!(!analysis.is_mangled("clubTagCache"));
+	});
+}
+
+#[test]
+fn an_at_persisted_marker_on_the_interface_exempts_its_members() {
+	with_declarations(NESTED_INSTANCE_TREE, PERSISTED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert_eq!(
+			analysis
+				.exemptions()
+				.get("grantedReceipts")
+				.map(|reason| reason.as_str()),
+			Some("persisted"),
+			"a member of a @persisted interface keeps its spelling without repeating the marker"
+		);
+	});
+}
+
+#[test]
+fn persisted_is_reported_apart_from_public() {
+	with_declarations(NESTED_INSTANCE_TREE, PERSISTED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		/*
+		 * The two reasons are different obligations: `public marker` is answered by shipping reader
+		 * and writer together, `persisted` only by a migration. A report that blurred them would
+		 * hide which names carry the migration.
+		 */
+		let persisted = analysis
+			.exemptions()
+			.get("clubTagCache")
+			.map(|reason| reason.as_str());
+		assert_eq!(persisted, Some("persisted"));
+		assert_ne!(persisted, Some("public marker"));
+	});
+}
+
+#[test]
+fn an_unmarked_member_of_an_unmarked_document_still_mangles() {
+	with_declarations(NESTED_INSTANCE_TREE, PERSISTED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert!(
+			!analysis.exemptions().contains_key("clubId"),
+			"an unmarked member of an unmarked interface must stay a candidate, or the marker \
+			 becomes an opt-in scheme for the whole shape"
+		);
+	});
+}
+
+#[test]
+fn an_unmarked_sibling_still_mangles() {	/*
 	 * The marker has to be narrow, or the rule becomes "every interface with one public field is
 	 * readable" — which would be the opt-in scheme §1 rejected.
 	 */

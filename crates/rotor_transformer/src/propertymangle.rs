@@ -43,6 +43,15 @@ pub enum ExemptionReason {
 	/// Marked `/** @public */`, on the declaration or on its containing interface: an author
 	/// stating that the name leaves this program.
 	PublicMarker,
+	/// Marked `/** @persisted */`, on the declaration or on its containing interface: the name is
+	/// written into storage that outlives this release, so renaming it is a data migration.
+	///
+	/// Distinct from `PublicMarker` on purpose. "Something outside reads this name" and "a document
+	/// written by a past release already has this name" are different facts with different exits:
+	/// the first is answered by shipping the reader and the writer together, the second only by a
+	/// migration. Collapsing them would hide a migration obligation behind a marker that reads like
+	/// a visibility decision.
+	Persisted,
 	/// Exported from a module, so its spelling is part of that module's seam.
 	Exported,
 	/// A member of an `enum`: a value read, not a key.
@@ -90,6 +99,7 @@ impl ExemptionReason {
 		match self {
 			Self::Allowlisted => "allowlisted",
 			Self::PublicMarker => "public marker",
+			Self::Persisted => "persisted",
 			Self::Exported => "exported",
 			Self::EnumMember => "enum member",
 			Self::ForeignDeclaration => "foreign declaration",
@@ -740,6 +750,20 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 		 * what decides: ours may be renamed, a package's may not.
 		 */
 		/*
+		 * An `@persisted` marker outlives the release boundary, so it is checked first: a name
+		 * that is both visible outside the program and already written into storage is the stronger
+		 * constraint, and reporting it as `public marker` would hide the migration obligation.
+		 */
+		if has_persisted_marker(node) || containing_interface_has_tag(node, "persisted") {
+			analysis
+				.exempt
+				.entry(name_node.text().to_owned())
+				.or_insert(ExemptionReason::Persisted);
+
+			return;
+		}
+
+		/*
 		 * An `@public` marker on the declaration keeps the name's spelling.
 		 *
 		 * Spec §1's one authoring escape hatch: a member whose name is part of a seam that leaves
@@ -1232,12 +1256,13 @@ fn has_macro_metadata(declaration: P<Node>) -> bool {
 /// Whether `declaration` carries a bare `/** @<name> */` tag.
 ///
 /// The tag has no comment text, so it is matched by name rather than by parsing flags: `@public`
-/// is the whole tag, unlike `@metadata macro` where the flag lives in the comment body.
-fn has_public_marker(declaration: P<Node>) -> bool {
+/// and `@persisted` are the whole tag, unlike `@metadata macro` where the flag lives in the
+/// comment body.
+fn has_bare_tag(declaration: P<Node>, tag_name: &str) -> bool {
 	for jsdoc in declaration.jsdoc(None) {
 		if jsdoc_tags(*jsdoc)
 			.iter()
-			.any(|tag| tag.tag_name().text() == "public")
+			.any(|tag| tag.tag_name().text() == tag_name)
 		{
 			return true;
 		}
@@ -1246,22 +1271,43 @@ fn has_public_marker(declaration: P<Node>) -> bool {
 	false
 }
 
-/// Whether the nearest enclosing interface declaration carries `/** @public */`.
+/// Whether `declaration` carries `/** @public */`.
+fn has_public_marker(declaration: P<Node>) -> bool {
+	has_bare_tag(declaration, "public")
+}
+
+/// Whether `declaration` carries `/** @persisted */`.
 ///
-/// Spec §1 allows the marker "on the declaration, or an `@public` tag in the containing interface",
-/// so that a whole payload shape can be declared as leaving the program without repeating the
-/// marker on every member.
-fn containing_interface_is_public(node: P<Node>) -> bool {
+/// The vocabulary the limits doc's "values that cross a build boundary" section names: a name
+/// written into a DataStore document, a saved loadout, a migration ledger — anything a past release
+/// already wrote under its own spelling. Renaming it is a migration, not a rename, so the author
+/// says so and the marker keeps it greppable (#850).
+fn has_persisted_marker(declaration: P<Node>) -> bool {
+	has_bare_tag(declaration, "persisted")
+}
+
+/// Whether the nearest enclosing interface declaration carries a bare `@<tag_name>` tag.
+///
+/// Spec §1 allows the `@public` marker "on the declaration, or an `@public` tag in the containing
+/// interface", so that a whole payload shape can be declared as leaving the program without
+/// repeating the marker on every member. `@persisted` follows the same shape for the same reason:
+/// a document type is one decision, not one per field.
+fn containing_interface_has_tag(node: P<Node>, tag_name: &str) -> bool {
 	let mut current = node.parent();
 	while let Some(ancestor) = current {
 		if tsast::is_interface_declaration(ancestor) {
-			return has_public_marker(ancestor);
+			return has_bare_tag(ancestor, tag_name);
 		}
 
 		current = ancestor.parent();
 	}
 
 	false
+}
+
+/// Whether the nearest enclosing interface declaration carries `/** @public */`.
+fn containing_interface_is_public(node: P<Node>) -> bool {
+	containing_interface_has_tag(node, "public")
 }
 
 /// Whether `declaration` has a `@<tag_name>` JSDoc tag carrying `flag` in its comment body.
