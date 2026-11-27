@@ -859,7 +859,7 @@ fn is_enum_member(name_node: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
 }
 
 /// Whether a path belongs to code this build does not compile.
-fn is_foreign_path(file_name: &str) -> bool {
+pub(crate) fn is_foreign_path(file_name: &str) -> bool {
 	let normalized = file_name.replace('\\', "/");
 	if normalized.ends_with(".d.ts") {
 		return true;
@@ -1449,14 +1449,17 @@ fn exempt_dotted_path_segments(program: &'static Program, analysis: &mut MangleA
 	}
 }
 
-/// Exempts names a module exports.
+/// Exempts the names a *foreign* module exports.
 ///
-/// The export table a module returns is built from the *symbol* (`exports.readState = readState`
-/// or `{ readState = readState }`), which no property rewrite touches, while a consumer's
-/// `mod.readState` *is* rewritten. Renaming therefore splits the two sides: the table declares one
-/// key and every caller asks for another, and the call reads nil.
+/// A package's export table is written by that package's own build, from the original spelling,
+/// while a consumer's `pkg.member` *is* rewritten. Renaming here would make the table declare one
+/// key and the caller ask for another, so the read comes back nil. The name is spelled the same
+/// on both sides, which is why it cannot be told apart from a local export by the name alone —
+/// the file it comes from is the only thing that decides.
 ///
-/// An `export default` or a re-export is a declaration's own name, so the same walk catches those.
+/// Our own exports are *not* exempt (#848): `get_export_pair` mangles the key and the named-import
+/// read applies the same rename, so both sides move together. `export default` keeps its literal
+/// spelling at that site, since `default` is syntax rather than a symbol.
 fn exempt_exported_names(program: &'static Program, analysis: &mut MangleAnalysis) {
 	fn descend(node: P<Node>, out: &mut Vec<String>) {
 		/*
@@ -1521,16 +1524,21 @@ fn exempt_exported_names(program: &'static Program, analysis: &mut MangleAnalysi
 
 	for &source_file in program.source_files() {
 		/*
-		 * Foreign files are visited too. A package's exports are reached as `pkg.member`, which is
-		 * an ordinary property access the transform would rewrite: `_capability.configFingerprint`
-		 * is `export declare function configFingerprint`, and renaming it while the package's own
-		 * Lua keeps the original name reads nil. That name is spelled the same here, so it has to
-		 * be exempt exactly like a local export.
+		 * Only foreign exports are exempt. One of ours is renamed at both ends — the table key by
+		 * `get_export_pair`, the consumer read by the named-import transform — so exempting it
+		 * would be the one thing keeping the name readable (#848).
 		 */
+		if !is_foreign_path(source_file.file_name()) {
+			continue;
+		}
+
 		let mut names = Vec::new();
 		descend(source_file.as_node(), &mut names);
 		for name in names {
-			analysis.exempt.entry(name).or_insert(ExemptionReason::Exported);
+			analysis
+				.exempt
+				.entry(name)
+				.or_insert(ExemptionReason::ForeignDeclaration);
 		}
 	}
 }

@@ -11,6 +11,7 @@ use crate::dispatch::transform_expression;
 use crate::exports::{get_original_symbol_of_node, is_symbol_mutable, is_symbol_of_value};
 use crate::identifier::{transform_identifier, validate_identifier};
 use crate::prelude::*;
+use crate::propertymangle::is_foreign_path;
 use crate::statements::transform_variable;
 
 /// `cleanModuleName` (`util/cleanModuleName.ts`): every non-word character becomes `_`. Go's
@@ -258,6 +259,13 @@ pub fn transform_import_declaration(state: &mut State<'_>, node: P<Node>) -> Sta
 		}
 
 		if let Some(named_bindings) = clause.named_bindings {
+			/*
+			 * A named read only follows the rename when the producing module is ours. A package's
+			 * table keeps the spelling its own build gave it, so mangling the read would ask for a
+			 * key that was never written (#848).
+			 */
+			let source_is_foreign = get_source_file_from_module_specifier(state, module_specifier)
+				.is_none_or(|file| is_foreign_path(file.file_name()));
 			if tsast::is_namespace_import(named_bindings) {
 				// Namespace import logic (L93-99): the whole module table, never elided.
 				let captured = state.capture_statements(|state| {
@@ -276,9 +284,20 @@ pub fn transform_import_declaration(state: &mut State<'_>, node: P<Node>) -> Sta
 					};
 					if is_referenced_alias_value(state, element, name) {
 						let property_name = element.property_name().unwrap_or(name);
+						/*
+						 * The read has to follow the producer's rename. `get_export_pair` mangles
+						 * the key the export table is built with, so a read that spelled the
+						 * original would ask for a key that no longer exists. Before this, the two
+						 * sides only agreed because every export was exempt (#848).
+						 */
+						let read_name = if source_is_foreign {
+							property_name.text().to_owned()
+						} else {
+							state.mangle_name(property_name.text())
+						};
 						let captured = state.capture_statements(|state| {
 							let module = import_exp.get(state);
-							let value = state.ast.property_access(module, property_name.text());
+							let value = state.ast.property_access(module, &read_name);
 							transform_variable(state, name, Some(value));
 						});
 						state.ast.list_push_list(statements, captured);
@@ -441,6 +460,17 @@ fn transform_export_from(state: &mut State<'_>, node: P<Node>) -> Statements {
 
 	let module_id = state.get_module_id_from_node(node);
 	if let Some(export_clause) = export_clause {
+		/*
+		 * Whether this re-export's keys may follow the rename. Re-exporting from one of our own
+		 * modules copies a key we produce, so the copy has to spell the name the same way
+		 * `get_export_pair` did. Re-exporting from a package copies a key that package's own Rust
+		 * build produced, which no rename here touches (#848).
+		 *
+		 * `export * from` needs no decision: its loop copies whatever keys the source table has,
+		 * whatever their spelling.
+		 */
+		let source_is_foreign = get_source_file_from_module_specifier(state, module_specifier)
+			.is_none_or(|file| is_foreign_path(file.file_name()));
 		if tsast::is_named_exports(export_clause) {
 			// export { a, b, c } from "./module";
 			for &element in export_clause.elements() {
@@ -449,7 +479,12 @@ fn transform_export_from(state: &mut State<'_>, node: P<Node>) -> Statements {
 						continue;
 					};
 					let property_name = element.property_name().unwrap_or(name);
-					let left = state.ast.property_access(module_id, name.text());
+					let export_name = if source_is_foreign {
+						name.text().to_owned()
+					} else {
+						state.mangle_name(name.text())
+					};
+					let left = state.ast.property_access(module_id, &export_name);
 					let right = state.ast.property_access(import_exp, property_name.text());
 					let assignment = state.ast.assignment(left, AssignmentOperator::Assign, right);
 					state.ast.list_push(statements, assignment);

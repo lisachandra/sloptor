@@ -182,18 +182,24 @@ pub fn handle_exports(state: &mut State<'_>, source_file: P<SourceFile>, symbol:
 /// `getExportPair`: `[exportName, luauId]`. `export { a as b }` gives `("b", <a>)`; otherwise the
 /// symbol's name and an identifier, a default-exported named function or class using its
 /// declared name.
+///
+/// The key is the one place an export's spelling is decided: every shape above builds its table
+/// from this `String`, so mangling it here covers `exports.foo = foo`, `{ foo = foo }`, the
+/// `export *` copy loop and re-exports at once. The *value* stays the declaration's own
+/// identifier — a property rename must never touch a local binding name (#848).
 pub fn get_export_pair(state: &mut State<'_>, export_symbol: P<Symbol>) -> (String, NodeId) {
 	let declaration = export_symbol.declarations().first().copied();
 	if let Some(declaration) = declaration
 		&& tsast::is_export_specifier(declaration)
 	{
 		let name_node = declaration.property_name().or_else(|| declaration.name());
+		/* `export { a as b }` exports under `b`, so `b` is what a consumer reads. */
 		let export_name = declaration.name().map_or("", |name| name.text());
 		let id = match name_node {
 			Some(name_node) => transform_identifier_defined(state, name_node),
 			None => state.ast.none(),
 		};
-		return (export_name.to_owned(), id);
+		return (mangle_export_key(state, export_name), id);
 	}
 	let mut name = export_symbol.name();
 	if name == "default"
@@ -203,7 +209,19 @@ pub fn get_export_pair(state: &mut State<'_>, export_symbol: P<Symbol>) -> (Stri
 	{
 		name = declaration_name.text();
 	}
-	(export_symbol.name().to_owned(), state.ast.id(name))
+	(mangle_export_key(state, export_symbol.name()), state.ast.id(name))
+}
+
+/// The export table's key for `name`.
+///
+/// `default` is not a symbol name — it is the syntax's own key for "the module's main export"
+/// — so it keeps its spelling. Every other export name is a property a consumer reads and is
+/// therefore renameable.
+fn mangle_export_key(state: &State<'_>, name: &str) -> String {
+	if name == "default" {
+		return name.to_owned();
+	}
+	state.mangle_name(name)
 }
 
 /// `isExportSymbolFromExportFrom`: a declaration is a specifier of an `export ... from`.
