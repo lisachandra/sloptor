@@ -1050,7 +1050,7 @@ fn exempt_string_literals(program: &'static Program, analysis: &mut MangleAnalys
 	}
 }
 
-/// Exempts the members of every type the program hands to a callable declared in a foreign file.
+/// Exempts the members of every type the program hands to a **Flamework macro**.
 ///
 /// [`exempt_string_literals`] catches the script-supplied names: `isBoolAction("jump")`,
 /// `FindFirstChild("Position")`. It cannot catch the *generated* ones. A macro reflects over its
@@ -1059,7 +1059,8 @@ fn exempt_string_literals(program: &'static Program, analysis: &mut MangleAnalys
 ///
 /// - `createDataStoreValidator<PlayerDocument>()` (`@lisachandra/platform`) emits a schema literal
 ///   at the top of the consuming module, naming every field of `PlayerDocument`.
-/// - `component<T>()` (`@rbxts/matter`) emits a component's field list the same way.
+/// - `registry.register<TComponent, TPayload>()` (`@lisachandra/matter`) emits a `componentGuard`
+///   and `serializerMetadata`, naming every field of both types.
 /// - `MessageEmitter.create<T>()` (`@rbxts/tether`) emits `serializerMetadata`, naming every field
 ///   of `T` and its nested shapes, which is what drives wire encoding.
 ///
@@ -1067,17 +1068,28 @@ fn exempt_string_literals(program: &'static Program, analysis: &mut MangleAnalys
 /// the serializer looks up a key the payload no longer has, reads nil for a field the schema called
 /// required, and throws from inside a package that this build never touches.
 ///
-/// The rule is stated over *where the callable is declared*, not over which callables are macros.
-/// A macro is a function in a prebuilt package — that is what makes it a compile-time expander
-/// rather than a runtime call — so a type argument crossing that boundary is precisely the type a
-/// macro could have reflected over. Recognising the three names instead would be a list that goes
-/// stale the first time a fourth macro is adopted, and it would have to live in the analysis, which
-/// by construction runs before expansion and cannot see macro output anyway.
+/// # Why the tag, and not the declaration site
 ///
-/// This over-approximates: a type argument to an ordinary foreign function (a generic utility in a
-/// prebuilt package) is exempted without any macro being involved. That is the safe direction — a
-/// wrong exemption leaves a name readable — and it is narrow in practice, since a foreign generic
-/// applied to one of our interfaces is already rare.
+/// The rule used to exempt a type argument to *any* foreign callable, on the reasoning that a macro
+/// is a function in a prebuilt package. That is true but not the converse: most foreign callables
+/// are ordinary functions whose type arguments are erased, and exempting their arguments was pure
+/// over-approximation. `component<T>()` (`@rbxts/matter`) is the case that forced the issue — it
+/// expands to `component("Name")` and reads no type at all, so everything reached through
+/// `component<Components["Car"]>()` stayed readable for nothing (#844). 47 of 1434 registry names
+/// were held back that way, 20 of them inside the set #837 audited.
+///
+/// What actually distinguishes an expander is the `@metadata macro` JSDoc tag, which Flamework
+/// itself reads ([`rotor_flamework`]'s `read_macro_metadata`) and which survives into the emitted
+/// `.d.ts` of every package in the tree. `component<T>()` has no tag precisely because it bakes
+/// nothing. Keying on the tag is not a list of names that goes stale, and it stays on the safe side
+/// of the asymmetry the rest of this pass is built around:
+///
+/// - A macro that forgot the tag loses only its own exemption, and the registry gate (#838) plus
+///   the payload-field-key audit in `mangleAllowlist.mjs` catch the desync at build time, not at
+///   runtime.
+/// - A helper method *on* a class that has a tagged macro elsewhere in its body is still exempted,
+///   because the tag is read from the class declaration as well as the function (`MessageEmitter`'s
+///   `create` is a static method, and `Serdes.getSchema` an instance one).
 ///
 /// The argument's *type* is read through the checker rather than from the AST, because the shapes
 /// that matter are not always bare references. `component<Components["MatchState"]>("MatchState")`
@@ -1105,15 +1117,15 @@ fn exempt_foreign_type_arguments(program: &'static Program, analysis: &mut Mangl
 			};
 
 			/*
-			 * The callee has to live outside this compilation for the macro case to be possible.
-			 * `checker.get_symbol_at_location` answers for the callee expression, and a symbol
-			 * declared only in foreign files is what [`declares_in_foreign_file`] reports.
+			 * The callee has to be a Flamework macro, and `@metadata macro` is what says so.
+			 * Merely being foreign is not enough: an ordinary foreign generic erases its type
+			 * arguments, and exempting those was the over-approximation #844 removed.
 			 */
 			let Some(callee) = node.expression() else {
 				continue;
 			};
 
-			if !is_foreign_callable(callee, &mut checker) {
+			if !is_macro_callable(callee, &mut checker) {
 				continue;
 			}
 
@@ -1142,13 +1154,18 @@ fn call_type_arguments(node: P<Node>) -> Option<&'static [P<Node>]> {
 	None
 }
 
-/// Whether a callee resolves to a declaration outside this compilation.
+/// Whether a callee resolves to a **Flamework macro**: a foreign declaration carrying `@metadata
+/// macro`.
 ///
 /// An imported callee resolves to an *import alias*, whose own declaration is the `import` statement
-/// in our file — so following the alias is what makes `createEmitter<T>()` from a package report
-/// foreign at all. Without it the symbol is local and every real macro reads as ours, which is the
-/// case that matters most: every macro in this repo is imported.
-fn is_foreign_callable(callee: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
+/// in our file — so following the alias is what makes `createDataStoreValidator<T>()` from a package
+/// report foreign at all. Without it the symbol is local and every real macro reads as ours, which
+/// is the case that matters most: every macro in this repo is imported.
+///
+/// The tag has to come from *our* declaration because the macro's own `.d.ts` is prebuilt Luau's
+/// too: `MessageEmitter.create` is a static method, so the symbol is a property of the class, and
+/// the tag sits on the method declaration the class's `.d.ts` carries.
+fn is_macro_callable(callee: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
 	let name_node = tsast::skip_downwards(callee);
 
 	let Some(symbol) = checker.get_symbol_at_location(name_node) else {
@@ -1161,7 +1178,53 @@ fn is_foreign_callable(callee: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
 		symbol
 	};
 
-	declares_in_foreign_file(symbol)
+	/*
+	 * A local declaration cannot be a macro, however it is tagged: expansion replaces the call with
+	 * generated code, and a function this build compiles is not replaced. Keeping the foreign check
+	 * means a stray `@metadata macro` in our own source cannot silently widen the exemption.
+	 */
+	if !declares_in_foreign_file(symbol) {
+		return false;
+	}
+
+	symbol
+		.declarations()
+		.iter()
+		.any(|&declaration| has_macro_metadata(declaration))
+}
+
+/// Whether a declaration carries `@metadata macro`.
+///
+/// [`rotor_flamework`]'s `read_macro_metadata` parses the tag's comments as whitespace-separated
+/// flags; the only flag this pass cares about is `macro`, so the whole tag is read and the flag
+/// looked up rather than reproducing that parser. A class declaration is accepted as well as a
+/// function, because a static macro method's symbol is declared by the method but its calling
+/// convention is the class's.
+fn has_macro_metadata(declaration: P<Node>) -> bool {
+	for jsdoc in declaration.jsdoc(None) {
+		for tag in jsdoc_tags(*jsdoc) {
+			if tag.tag_name().text() != "metadata" {
+				continue;
+			}
+
+			for comment in tag.comments() {
+				let text = rotor_tsrs::scanner::get_text_of_node(*comment);
+				if text
+					.split_whitespace()
+					.any(|field| field.trim_matches(|c| matches!(c, '{' | '}' | '@' | '*' | '/' | ',')) == "macro")
+				{
+					return true;
+				}
+			}
+		}
+	}
+
+	false
+}
+
+/// A `JSDoc` node's tags, empty when it has none.
+fn jsdoc_tags(jsdoc: P<Node>) -> &'static [P<Node>] {
+	jsdoc.as_jsdoc().tags.map_or(&[], |tags| tags.nodes())
 }
 
 /// Every node under `node`, `node` included.

@@ -369,14 +369,16 @@ fn an_engine_method_redeclared_by_a_local_cast_is_exempt() {
 /// the transform never rewrites. The nested interface is the part a one-level walk misses — the
 /// emitted schema descends the same way the type does.
 const MACRO_PACKAGE_DECLARATIONS: &str = r#"
+/** @metadata macro */
 export declare function createEmitter<T>(): void;
 
 export declare function plainUtility<T>(): void;
 "#;
 
-/// The game-side source: one type argument to a foreign macro, one nested interface behind it.
+/// The game-side source: one type argument to a foreign macro, one nested interface behind it, and
+/// one type argument to a foreign function that is *not* a macro.
 const MACRO_TYPE_ARGUMENT_SOURCE: &str = r#"
-import { createEmitter } from "pkg";
+import { createEmitter, plainUtility } from "pkg";
 
 interface LevelProgress {
 	readonly level: number;
@@ -388,10 +390,19 @@ interface ProgressionMessage {
 	readonly progress: LevelProgress;
 }
 
+interface PlainPayload {
+	readonly unclaimed: number;
+}
+
 export const emitter = createEmitter<ProgressionMessage>();
+export const plain = plainUtility<PlainPayload>();
 
 export function readCadence(message: ProgressionMessage): number {
 	return message.cadence + message.progress.xpForNextLevel;
+}
+
+export function readPlain(payload: PlainPayload): number {
+	return payload.unclaimed;
 }
 "#;
 
@@ -430,6 +441,17 @@ fn a_type_argument_to_a_foreign_callable_exempts_its_members() {
 					"{name} is nested under a macro type argument and must keep its spelling"
 				);
 			}
+
+			/*
+			 * And the other direction, which is what #844 was about: a foreign function without the
+			 * tag erases its type argument, so nothing it is handed is baked anywhere.
+			 * `component<T>()` is the real instance — it expands to `component("Name")` and reads no
+			 * type at all, and exempting through it held 47 names readable for nothing.
+			 */
+			assert!(
+				analysis.is_mangled("unclaimed"),
+				"a type argument to a foreign non-macro is erased, so its members must mangle"
+			);
 		},
 	);
 }
