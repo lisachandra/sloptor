@@ -902,18 +902,25 @@ pub(crate) fn compile_project_program(
 	opts: &ProjectOptions,
 ) -> Result<Outputs, Failure> {
 	let source_files = project_source_files(program);
+	/*
+	 * Property mangling (#836) runs against the program *before* the pipeline replaces it.
+	 *
+	 * The transformed program only holds the files a transform actually ran on, so analysing it
+	 * makes the answer depend on how much of the build was incremental. A clean build then sees
+	 * fewer files than an incremental one, and a name whose only accesses lived in an unselected
+	 * file silently becomes a candidate — the unsafe direction. The original program is the full
+	 * set the user wrote, which is the only stable input.
+	 */
+	let mangling = apply_property_mangling(program, opts)?;
 	let pipeline = prepare_compile_pipeline(dir, program, &source_files, &opts.overlays, opts)?;
 	let program = pipeline.prepared.program;
 	let source_files = pipeline.prepared.source_files;
 	let mut pctx = new_project_context(dir, program, opts)?;
 	pctx.source_traces = pipeline.prepared.source_traces;
 
-	/*
-	 * Property mangling (#836): one program-wide pass, before any file transforms. The analysis
-	 * has to see the whole program because a single unresolvable dynamic access anywhere is what
-	 * decides a name is unsafe everywhere.
-	 */
-	apply_property_mangling(&mut pctx, program, opts)?;
+	if let Some(mangling) = mangling {
+		install_property_mangling(&mut pctx, mangling);
+	}
 
 	let (outputs, _) = compile_project_source_files(dir, program, &pctx, &source_files, opts)?;
 	Ok(outputs)
@@ -928,15 +935,20 @@ pub(crate) fn compile_project_program(
 /// - With `--mangle-report`, writes the analysis out for the project's registry generator. This
 ///   runs whether or not a registry exists yet, because it is how the first one gets generated.
 /// - With `--mangle-registry`, applies that registry's committed map.
+///
+/// Split from [`install_property_mangling`] because the analysis must run against the *original*
+/// program, before the compile pipeline replaces it: the transformed program only holds the files a
+/// transform actually ran on, so analysing it makes the answer depend on how much of the build was
+/// incremental. The original program's checkers are released once the pipeline is done with them, so
+/// there is no later moment at which they could be asked.
 pub(crate) fn apply_property_mangling(
-	pctx: &mut ProjectContext,
 	program: &'static Program,
 	opts: &ProjectOptions,
-) -> Result<(), Failure> {
+) -> Result<Option<PropertyMangling>, Failure> {
 	let registry_path = Some(&opts.mangle_registry_path).filter(|path| !path.is_empty());
 	let report_path = Some(&opts.mangle_report_path).filter(|path| !path.is_empty());
 	if registry_path.is_none() && report_path.is_none() {
-		return Ok(());
+		return Ok(None);
 	}
 
 	let registry = match registry_path {
@@ -974,12 +986,21 @@ pub(crate) fn apply_property_mangling(
 		}
 	}
 
-	if mangles.is_empty() {
-		return Ok(());
+	Ok(Some(PropertyMangling { mangles }))
+}
+
+/// The map [`apply_property_mangling`] produced, ready to install on a project context.
+pub(crate) struct PropertyMangling {
+	mangles: std::collections::BTreeMap<String, String>,
+}
+
+/// Installs a [`PropertyMangling`] on the project context that emits this build.
+pub(crate) fn install_property_mangling(pctx: &mut ProjectContext, mangling: PropertyMangling) {
+	if mangling.mangles.is_empty() {
+		return;
 	}
 
-	pctx.property_mangles = mangles;
-	Ok(())
+	pctx.property_mangles = mangling.mangles;
 }
 
 /// `projectSourceFiles`: not declarations, not from external libraries or project references,

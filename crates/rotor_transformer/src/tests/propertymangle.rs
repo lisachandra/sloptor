@@ -279,3 +279,86 @@ fn a_dotted_path_literal_exempts_each_segment() {
 		}
 	});
 }
+
+/// An engine class declared the way `@rbxts/types` declares `Pages`.
+///
+/// The distinction the regression turns on: `IsFinished` is a *property* signature, while
+/// `GetCurrentPage` and `AdvanceToNextPageAsync` are *method* signatures. A collector that only
+/// knew properties exempted the first and renamed the other two.
+const ENGINE_PAGES_DECLARATIONS: &str = r#"
+declare class Pages<T = unknown> {
+	readonly IsFinished: boolean;
+	GetCurrentPage(this: Pages): Array<T>;
+	AdvanceToNextPageAsync(this: Pages): void;
+}
+
+declare const players: {
+	getBanHistoryAsync(userId: number): Pages<{ IsEligibleForUnban: boolean }>;
+};
+
+export { players };
+"#;
+
+/// The shape in `src/server/security/banAuthority.ts`: an engine object re-declared locally.
+///
+/// The cast is what makes this dangerous. `getBanHistoryAsync` is typed by the *engine* to return
+/// `Pages<T>`, but the local `as { ... }` throws that away and substitutes a type literal the build
+/// owns — so `is_foreign_declaration` sees a `.ts` declaration and calls the member ours.
+const ENGINE_METHOD_SOURCE: &str = r#"
+import { players } from "./instances";
+
+interface BanHistoryEntry {
+	readonly IsEligibleForUnban: boolean;
+}
+
+export function readActiveBans(userId: number): ReadonlyArray<BanHistoryEntry> {
+	const entries: Array<BanHistoryEntry> = [];
+	let pages = players.getBanHistoryAsync(userId) as {
+		AdvanceToNextPageAsync: () => void;
+		GetCurrentPage: () => ReadonlyArray<BanHistoryEntry>;
+		IsFinished: boolean;
+	};
+	while (true) {
+		const page = pages.GetCurrentPage();
+		for (const entry of page) {
+			if (entry.IsEligibleForUnban) {
+				entries.push(entry);
+			}
+		}
+
+		if (pages.IsFinished) {
+			break;
+		}
+
+		pages.AdvanceToNextPageAsync();
+	}
+
+	return entries;
+}
+"#;
+
+#[test]
+fn an_engine_method_redeclared_by_a_local_cast_is_exempt() {
+	with_declarations(ENGINE_PAGES_DECLARATIONS, ENGINE_METHOD_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+		let exemptions = analysis.exemptions();
+
+		/*
+		 * These two are *methods* in the engine's `.d.ts`. Renaming them emits `pages.sxg0at()`,
+		 * which the engine does not answer — and the failure is invisible to the test suite, because
+		 * a spec's mock is rewritten in lockstep. `readActiveBans` catches the error and reports "no
+		 * bans", so the symptom is a silently disabled security check rather than a crash.
+		 */
+		for name in ["GetCurrentPage", "AdvanceToNextPageAsync"] {
+			assert!(
+				exemptions.contains_key(name),
+				"{name} is an engine method and must keep its spelling"
+			);
+			assert!(!analysis.is_mangled(name), "{name} must not be a candidate");
+		}
+
+		// The property-form member, which the collector already handled, stays exempt too.
+		assert!(!analysis.is_mangled("IsFinished"), "IsFinished must not be a candidate");
+	});
+}
+

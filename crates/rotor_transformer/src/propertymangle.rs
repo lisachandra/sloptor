@@ -818,21 +818,38 @@ fn string_literal_text(node: P<Node>) -> Option<String> {
 	Some(text)
 }
 
-/// Collects property member names from a declaration file.
+/// Collects member names from a declaration file.
 ///
-/// Descends *through* a property declaration rather than stopping at it. A generated instance
-/// tree nests one level per child — `MatchHud: Folder & { BoostGauge: Frame & { BoostInner: ... } }`
-/// — so returning at the outermost member collected `MatchHud` and `BoostGauge` while leaving every
-/// deeper name a candidate. Those deeper names are Roblox Instance names, and
-/// `ReactTemplate.fromInstance` resolves them by `child.Name` at runtime: renaming `BoostInner` in
-/// `templateChildren` orphaned the child and broke every template-backed component.
+/// Every member kind, not just properties. `IsFinished: boolean` and
+/// `GetCurrentPage(this: Pages): Array<T>` are both members of the engine's `Pages` class, but only
+/// the first is a *property* signature; the second is a *method* signature. Collecting only the
+/// property forms left every engine method name a candidate, and `pages.GetCurrentPage()` in
+/// `src/server/security/banAuthority.ts` was rewritten to `pages.sxg0at()` — a call the engine does
+/// not answer. The suite stayed green because the spec's mock is mangled in lockstep with the
+/// source, so only production would have failed.
+///
+/// Descends *through* a member rather than stopping at it. A generated instance tree nests one level
+/// per child — `MatchHud: Folder & { BoostGauge: Frame & { BoostInner: ... } }` — so returning at the
+/// outermost member collected `MatchHud` and `BoostGauge` while leaving every deeper name a
+/// candidate. Those deeper names are Roblox Instance names, and `ReactTemplate.fromInstance`
+/// resolves them by `child.Name` at runtime: renaming `BoostInner` in `templateChildren` orphaned
+/// the child and broke every template-backed component.
 fn collect_declared_property_names(source_file: P<tsast::SourceFile>, out: &mut Vec<String>) {
+	fn is_member_declaration(node: P<Node>) -> bool {
+		tsast::is_property_declaration(node)
+			|| tsast::is_property_signature_declaration(node)
+			|| tsast::is_method_declaration(node)
+			|| tsast::is_method_signature_declaration(node)
+			|| tsast::is_get_accessor_declaration(node)
+			|| tsast::is_set_accessor_declaration(node)
+	}
+
 	fn descend(node: P<Node>, out: &mut Vec<String>) {
 		if node.kind() == Kind::Identifier {
 			return;
 		}
 
-		if tsast::is_property_declaration(node) || tsast::is_property_signature_declaration(node) {
+		if is_member_declaration(node) {
 			if let Some(name) = node.name() {
 				// A computed name has no fixed spelling, and `Text` panics on it; it declares
 				// nothing a rename could keep working, so there is nothing to exempt.
@@ -841,7 +858,7 @@ fn collect_declared_property_names(source_file: P<tsast::SourceFile>, out: &mut 
 				}
 			}
 
-			// Fall through: the member's own type literal holds the next level of instance names.
+			// Fall through: the member's own signature or type literal holds the next level.
 		}
 
 		let mut children = Vec::new();

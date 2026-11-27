@@ -413,6 +413,19 @@ fn build_after_copy(
 
 	// Declarations describe the source the user wrote, not the source transformers produced.
 	let original_program = *program;
+	/*
+	 * Property mangling (#836): the program-wide pass, before any file transforms. It runs here as
+	 * well as on the in-memory `compile_project` path because this is the path a CLI build takes;
+	 * without it a real build would silently emit an unmangled bundle.
+	 *
+	 * `original_program`, not `program`, and before the pipeline: the pipeline replaces the latter
+	 * with the transformed one, which only holds the files a transform actually ran on. Analysing
+	 * that makes the answer depend on how much of the build was incremental — a clean build sees
+	 * fewer files than an incremental one, and a name whose only accesses were in an unselected file
+	 * silently becomes a candidate. That is the unsafe direction, so the analysis reads the full
+	 * program the user wrote, while its checkers are still live.
+	 */
+	let mangling = crate::project::apply_property_mangling(original_program, opts)?;
 	let selected_paths: HashSet<String> = selected_files
 		.iter()
 		.map(|file| normalize_source_file_path(file.file_name()))
@@ -480,11 +493,12 @@ fn build_after_copy(
 	pctx.source_traces = prepared.source_traces.clone();
 
 	/*
-	 * Property mangling (#836): the program-wide pass, before any file transforms. It runs here as
-	 * well as on the in-memory `compile_project` path because this is the path a CLI build takes;
-	 * without it a real build would silently emit an unmangled bundle.
+	 * Property mangling (#836): installed on the context that emits, from the analysis taken above.
+	 * Kept separate from the analysis because the two must read different programs — see there.
 	 */
-	crate::project::apply_property_mangling(&mut pctx, program, opts)?;
+	if let Some(mangling) = mangling {
+		crate::project::install_property_mangling(&mut pctx, mangling);
+	}
 	let (outputs, source_maps) =
 		match crate::project::compile_project_source_files(dir, program, &pctx, &selected_files, opts) {
 			Ok(compiled) => compiled,
