@@ -434,6 +434,123 @@ fn a_type_argument_to_a_foreign_callable_exempts_its_members() {
 	);
 }
 
+/// A message whose collection member holds the type the schema has to spell.
+///
+/// This is the `ProgressionMessageMap` shape: `quests: ReadonlyArray<PublicQuestEntry>` puts the
+/// fields one level below a type *argument* of the member's type, not on a member of it. A walk
+/// that followed only members missed `cadence` entirely and never noticed, because an unrelated
+/// `new Array<PublicQuestEntry>()` in another module was exempting it by accident.
+const COLLECTION_MEMBER_SOURCE: &str = r#"
+import { createEmitter } from "pkg";
+
+interface QuestEntry {
+	readonly cadence: string;
+	readonly granted: boolean;
+}
+
+interface Projection {
+	readonly quests: ReadonlyArray<QuestEntry>;
+}
+
+export const emitter = createEmitter<Projection>();
+
+export function readCadence(projection: Projection): string {
+	return projection.quests[0].cadence;
+}
+"#;
+
+/// Declarations for the collection-member test: `noLib` is on, so `ReadonlyArray` has to exist.
+///
+/// Without it the member's type does not resolve to a reference at all, so there is no type argument
+/// to follow and the test would pass for the wrong reason.
+const COLLECTION_DECLARATIONS: &str = r#"
+declare interface ReadonlyArray<T> {
+	readonly length: number;
+	readonly [index: number]: T;
+}
+"#;
+
+#[test]
+fn a_collection_member_exempts_its_element_types_members() {
+	with_package(
+		COLLECTION_DECLARATIONS,
+		Some(MACRO_PACKAGE_DECLARATIONS),
+		COLLECTION_MEMBER_SOURCE,
+		|program| {
+			let analysis = crate::analyze(program, &BTreeSet::new());
+			let exemptions = analysis.exemptions();
+
+			/*
+			 * `serializerMetadata` spells `{ "quests", { "list", { "object", { { "cadence", ... } } } } }`,
+			 * so `cadence` and `granted` are data the transform never rewrites. The element type's
+			 * members are reachable only through `ReadonlyArray`'s own type argument.
+			 *
+			 * The *reason* recorded is first-wins, so a name the ordinary walk already exempted keeps
+			 * that reason; what matters is that it is not a candidate. Asserting the reason here would
+			 * pin an ordering between exemption passes rather than the rule under test.
+			 */
+			for name in ["cadence", "granted"] {
+				assert!(
+					exemptions.contains_key(name),
+					"{name} is nested under a collection member of a macro type argument"
+				);
+				assert!(!analysis.is_mangled(name), "{name} must not be a candidate");
+			}
+		},
+	);
+}
+
+/// A message arm reached through a union, the `PartyQueuePartyReturn` shape.
+///
+/// Four party messages share this return type, and its payload fields live in one arm of a union.
+/// `get_properties_of_type` on a union answers only the members common to every arm, so a walk
+/// that treated the union like an interface saw nothing and left `memberUserIds`, `queuedEntryId`
+/// and `partyVersionAtEnqueue` as candidates — while `serializerMetadata` spelled all three. A
+/// wire-key desync in a live message, found by auditing rather than by a failing spec because the
+/// specs' mocks are rewritten in lockstep.
+const UNION_ARM_SOURCE: &str = r#"
+import { createEmitter } from "pkg";
+
+interface ErrorResult {
+	readonly error: string;
+	readonly ok: false;
+}
+
+interface PartyPayload {
+	readonly leaderUserId: number;
+	readonly memberUserIds: ReadonlyArray<number>;
+	readonly queuedEntryId?: string;
+}
+
+type PartyReturn = ErrorResult | { readonly ok: true; readonly party?: PartyPayload };
+
+interface PartyMessageMap {
+	readonly queueReturn: PartyReturn;
+}
+
+export const emitter = createEmitter<PartyMessageMap>();
+
+export function readHead(payload: PartyReturn): number | undefined {
+	return payload.ok && payload.party ? payload.party.memberUserIds[0] : undefined;
+}
+"#;
+
+#[test]
+fn a_union_arm_exempts_the_payload_members_it_carries() {
+	with_package(COLLECTION_DECLARATIONS, Some(MACRO_PACKAGE_DECLARATIONS), UNION_ARM_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+		let exemptions = analysis.exemptions();
+
+		for name in ["memberUserIds", "queuedEntryId", "leaderUserId"] {
+			assert!(
+				exemptions.contains_key(name),
+				"{name} is carried by a union arm of a macro type argument"
+			);
+			assert!(!analysis.is_mangled(name), "{name} must not be a candidate");
+		}
+	});
+}
+
 /// A local generic: the type argument stays a candidate, because no macro can exist here.
 const LOCAL_GENERIC_SOURCE: &str = r#"
 interface LocalMessage {
@@ -468,3 +585,36 @@ fn a_type_argument_to_a_local_function_stays_a_candidate() {
 	});
 }
 
+/// A `new` expression over a package generic: the Flamework-macro shape cannot occur here.
+const NEW_EXPRESSION_SOURCE: &str = r#"
+interface AudioEvent {
+	readonly cue: string;
+}
+
+export function makeEvents(): Array<AudioEvent> {
+	const events = new Array<AudioEvent>();
+	return events;
+}
+
+export function readCue(event: AudioEvent): string {
+	return event.cue;
+}
+"#;
+
+#[test]
+fn a_type_argument_to_a_new_expression_does_not_exempt() {
+	with_package(NESTED_INSTANCE_TREE, None, NEW_EXPRESSION_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		/*
+		 * A macro is a decorated function that expands to an expression, so it can only occupy the
+		 * callee of a *call*. `new Array<AudioEvent>()` can never be one, and admitting `new` cost
+		 * 877 constructor applications in this repo — `Array`, `Map` and `Set` alone accounted for
+		 * 859 — each exempting every member of its type argument for no reason.
+		 */
+		assert!(
+			analysis.is_mangled("cue"),
+			"cue belongs to a type argument under `new`, where no macro can run"
+		);
+	});
+}

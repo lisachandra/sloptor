@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rotor_tsrs::ast::{self as tsast, ModifierFlags, SymbolFlags};
-use rotor_tsrs::checker::{LiteralValue, TypeChecker, TypeFlags};
+use rotor_tsrs::checker::{LiteralValue, ObjectFlags, TypeChecker, TypeFlags};
 use rotor_tsrs::compiler::Program;
 use rotor_tsrs::{Context, P};
 
@@ -1007,14 +1007,17 @@ fn exempt_foreign_type_arguments(program: &'static Program, analysis: &mut Mangl
 	}
 }
 
-/// The type-argument list of a call or `new` expression, if it carries one.
+/// The type-argument list of a **call** expression, if it carries one.
+///
+/// `new` is deliberately excluded. A Flamework macro is a decorated *function* that expands to an
+/// expression, so it can only ever occupy the callee position of a call; there is no construct in
+/// which `new Foo<T>()` is a macro expansion. Admitting `new` cost 877 applications in this repo —
+/// `new Array<T>()` (492), `new Map<K, V>()` (236), `new Set<T>()` (131) and a handful of engine
+/// constructors — each of which exempted every member of `T` for no reason. `new
+/// Array<BallAudioPlaybackEvent>()` alone was holding back `cue`, a plain audio field.
 fn call_type_arguments(node: P<Node>) -> Option<&'static [P<Node>]> {
 	if tsast::is_call_expression(node) {
 		return node.as_call_expression().type_arguments().map(|list| list.nodes());
-	}
-
-	if tsast::is_new_expression(node) {
-		return node.as_new_expression().type_arguments().map(|list| list.nodes());
 	}
 
 	None
@@ -1064,6 +1067,14 @@ fn collect_nodes(node: P<Node>, out: &mut Vec<P<Node>>) {
 /// `xpForNextLevel` inside `PublicLevelProgress` renamed while the metadata still reads it. The
 /// walk has to follow the same nesting the emitted table has.
 ///
+/// A member's type carries its own arguments, and those have to be entered as well.
+/// `quests: ReadonlyArray<PublicQuestEntry>` bakes every field of `PublicQuestEntry` into the
+/// metadata, but the argument lives on `Array`'s type, not on a member of `PublicQuestEntry` — so
+/// following only the *members* of a member's type misses it entirely. `cadence`, `granted` and
+/// `targetValue` reached the exemption for a while only by accident, through an unrelated
+/// `new Array<PublicQuestEntry>()` elsewhere in the program; the moment that constructor stopped
+/// being treated as a macro call, they became candidates while the metadata still spelled them.
+///
 /// `visited` breaks cycles (`TreeNode { children: TreeNode[] }`) and also keeps shared types from
 /// being walked once per reference. Only our own declarations are descended into: a foreign type's
 /// members are exempt already, from the declaration-file scan.
@@ -1079,6 +1090,38 @@ fn exempt_members_deeply(
 	}
 
 	visited.push(key);
+
+	/*
+	 * A union carries its members on the union type, not as properties of it. `get_properties_of_type`
+	 * on a union answers only the members *common* to every arm, so a field that exists in one arm —
+	 * `PartyQueuePartyReturn`'s `party` arm holds `memberUserIds`, `queuedEntryId` and the rest —
+	 * is invisible to the loop below and stayed a candidate while `serializerMetadata` spelled it.
+	 * Entering each arm is what makes the walk cover the shape the metadata actually bakes.
+	 */
+	if target.flags().intersects(TypeFlags::UnionOrIntersection) {
+		for &member in target.types() {
+			let member = checker.get_apparent_type(member);
+			exempt_members_deeply(analysis, checker, member, visited);
+		}
+
+		return;
+	}
+
+	/*
+	 * The type's own arguments, before its members: `Array<Entry>` has no `Entry` member to follow.
+	 *
+	 * Guarded by the object flag because the checker's `get_type_arguments` unwraps a type reference
+	 * and panics on anything else — and a member's type is very often not one (`Array<T>` is a
+	 * reference, but the `T` reached above is an interface, and a primitive has no arguments at all).
+	 */
+	if target.flags().intersects(TypeFlags::ObjectFlagsType)
+		&& target.object_flags().intersects(ObjectFlags::Reference)
+	{
+		for &argument in checker.get_type_arguments(target) {
+			let argument = checker.get_apparent_type(argument);
+			exempt_members_deeply(analysis, checker, argument, visited);
+		}
+	}
 
 	for &symbol in checker.get_properties_of_type(target) {
 		if symbol.flags().intersects(SymbolFlags::Prototype) {
