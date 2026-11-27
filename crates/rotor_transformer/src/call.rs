@@ -414,6 +414,13 @@ pub fn transform_property_call_expression_inner(
 	let property_access = expression.as_property_access_expression();
 	let call = node.as_call_expression();
 
+	/*
+	 * Property mangling (#836): `a.m()` must call the same key `a.m` reads. Applied once here so
+	 * every branch below — super calls, Luau-keyword names, plain method calls — uses the
+	 * rewritten name.
+	 */
+	let name = state.mangle_name(name);
+
 	// a in a.b()
 	validate_not_any_type(state, property_access.expression);
 	// a.b in a.b()
@@ -455,7 +462,7 @@ pub fn transform_property_call_expression_inner(
 
 	let call_expression = if is_method(state, expression) {
 		// a Luau keyword name needs a property access with an explicit self argument
-		if rotor_luau::is_valid_identifier(name) {
+		if rotor_luau::is_valid_identifier(&name) {
 			let base = convert_to_indexable_expression(&mut state.ast, base_expression);
 			let args = state.ast.list_from(args);
 			state.ast.method_call(name, base, args)

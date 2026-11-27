@@ -183,7 +183,13 @@ pub fn object_accessor(state: &mut State<'_>, parent_id: NodeId, t: P<Type>, nam
 	add_index_diagnostics(state, name, name_type);
 
 	if tsast::is_identifier(name) {
-		return state.ast.property_access(parent_id, name.text());
+		/*
+		 * `const { assembly } = readAllCarAssemblies()` reads the same member as
+		 * `assemblies[0].assembly`, so it has to go through the same rewrite. Without this the
+		 * object literal key is renamed while the destructuring read keeps the original spelling,
+		 * which reads nil at runtime.
+		 */
+		return state.ast.property_access(parent_id, state.mangle_name(name.text()));
 	} else if tsast::is_computed_property_name(name) {
 		let expression = transform_expression(state, name.as_computed_property_name().expression);
 		let index = add_one_if_array_type(state, t, expression);

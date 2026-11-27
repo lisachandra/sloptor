@@ -263,8 +263,14 @@ fn transform_jsx_attribute(state: &mut State<'_>, attribute: P<Node>, attributes
 	}
 
 	let name = jsx_attribute.name;
+	/*
+	 * A JSX attribute is a key on the element's props table, so the same member written as
+	 * `templateChildren` in a props object literal and as `templateChildren={..}` on an element has
+	 * to rename together. A namespaced name is not a member of a declared type, so it keeps its
+	 * spelling.
+	 */
 	let text = if tsast::is_identifier(name) {
-		name.text().to_owned()
+		state.mangle_name(name.text())
 	} else {
 		get_text_of_jsx_namespaced_name(name)
 	};

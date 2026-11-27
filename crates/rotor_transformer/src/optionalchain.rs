@@ -106,8 +106,14 @@ pub fn transform_optional_chain_inner(
 
 		if item.call_optional {
 			if item.kind == ChainItemKind::PropertyCall {
+				/*
+				 * `a.method?.()` reads the same key `a.method` does. The non-optional path goes
+				 * through `transform_property_access_expression_inner`, which mangles; this branch
+				 * builds the access directly, so it has to mangle too or the optional form looks up
+				 * the original spelling.
+				 */
 				let base = convert_to_indexable_expression(&mut state.ast, base_expression);
-				base_expression = state.ast.property_access(base, item.name);
+				base_expression = state.ast.property_access(base, state.mangle_name(item.name));
 			} else {
 				let object = inner_expression.as_element_access_expression().expression;
 				let object_type = state.get_type(object);

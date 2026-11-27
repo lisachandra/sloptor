@@ -190,6 +190,13 @@ pub fn transform_property_access_expression_inner(
 	let t = state.ck().get_non_optional_type(t);
 	add_index_diagnostics(state, node, t);
 
+	/*
+	 * Property mangling (#836): the analysis already decided whether this name may move, so the
+	 * rewrite is a lookup. It applies to the emitted key only — the type checker above ran on the
+	 * original name, so type information is unaffected.
+	 */
+	let name = state.mangle_name(name);
+
 	if is_delete_target(node) {
 		let base = convert_to_indexable_expression(&mut state.ast, expression);
 		let target = state.ast.property_access(base, name);

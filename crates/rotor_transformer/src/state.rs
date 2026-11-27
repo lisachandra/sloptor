@@ -203,6 +203,11 @@ pub struct StateOptions<'a> {
 	pub no_optimized_loops: bool,
 	/// `SkipSemanticDiagnostics`
 	pub skip_semantic_diagnostics: bool,
+	/// The property-mangling map: original name to replacement. Empty when mangling is off, which
+	/// is why every site checks `is_empty` rather than carrying a separate flag.
+	///
+	/// Borrowed from the project context, so every file in one compilation sees the same map.
+	pub property_mangles: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
 #[expect(clippy::struct_excessive_bools, reason = "Go's State fields")]
@@ -252,6 +257,8 @@ pub struct State<'a> {
 	pub is_luau_typed: bool,
 	/// Honors `[flamework] noSemanticDiagnostics`.
 	pub skip_semantic_diagnostics: bool,
+	/// The property-mangling map, empty when mangling is off.
+	pub property_mangles: Option<&'a std::collections::BTreeMap<String, String>>,
 	/// `export =` was seen.
 	pub has_export_equals: bool,
 	/// `export ... from` was seen.
@@ -327,6 +334,7 @@ impl<'a> State<'a> {
 			is_native: false,
 			is_luau_typed: false,
 			skip_semantic_diagnostics: options.skip_semantic_diagnostics,
+			property_mangles: options.property_mangles,
 			has_export_equals: false,
 			has_export_from: false,
 			prereq_stack: Vec::new(),
@@ -362,6 +370,27 @@ impl<'a> State<'a> {
 	/// The checker under rotor's Go-named API.
 	pub const fn ck(&mut self) -> TypeChecker<'_> {
 		TypeChecker::new(self.checker)
+	}
+
+	/// The replacement name for a property, if this compilation mangles it.
+	///
+	/// Returns the original name unchanged when mangling is off or the name is exempt, so every
+	/// call site can apply the result unconditionally: the transform is then a no-op by
+	/// construction rather than by a branch each site has to remember.
+	///
+	/// Owned rather than borrowed: a `&self` borrow would live across the `&mut state` the AST
+	/// needs immediately after, and the string is short and built once per property site.
+	#[must_use]
+	pub fn mangle_name(&self, name: &str) -> String {
+		match self.property_mangles.and_then(|map| map.get(name)) {
+			Some(mangled) => mangled.clone(),
+			None => name.to_owned(),
+		}
+	}
+
+	/// Whether this compilation mangles any property at all.
+	pub fn is_mangling(&self) -> bool {
+		self.property_mangles.is_some_and(|map| !map.is_empty())
 	}
 
 	/// Records an internal invariant violation: Go panics here, and the compile boundary turns

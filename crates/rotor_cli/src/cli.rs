@@ -326,6 +326,14 @@ pub struct BuildCommand {
 		default_missing_value = "true", value_parser = go_bool, value_name = BOOL_VALUE_NAME, help_heading = "Emit")]
 	pub luau_types: Option<bool>,
 
+	/// Property-mangling registry to apply (default: none)
+	#[arg(long = "mangle-registry", value_name = "PATH", help_heading = "Emit")]
+	pub mangle_registry: Option<String>,
+
+	/// Write the property-mangling analysis as JSON (default: none)
+	#[arg(long = "mangle-report", value_name = "PATH", help_heading = "Emit")]
+	pub mangle_report: Option<String>,
+
 	/// Only emit declaration files for a solution build (requires --build)
 	#[arg(long = "emit-declaration-only", alias = "emitDeclarationOnly", action = ArgAction::Set, num_args = 0..=1,
 		require_equals = true, default_missing_value = "true", value_parser = go_bool, value_name = BOOL_VALUE_NAME,

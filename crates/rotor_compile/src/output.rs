@@ -478,6 +478,13 @@ fn build_after_copy(
 	stop_project_context.stop();
 	let mut pctx = pctx?;
 	pctx.source_traces = prepared.source_traces.clone();
+
+	/*
+	 * Property mangling (#836): the program-wide pass, before any file transforms. It runs here as
+	 * well as on the in-memory `compile_project` path because this is the path a CLI build takes;
+	 * without it a real build would silently emit an unmangled bundle.
+	 */
+	crate::project::apply_property_mangling(&mut pctx, program, opts)?;
 	let (outputs, source_maps) =
 		match crate::project::compile_project_source_files(dir, program, &pctx, &selected_files, opts) {
 			Ok(compiled) => compiled,

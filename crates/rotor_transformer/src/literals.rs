@@ -286,9 +286,12 @@ fn transform_property_assignment(state: &mut State<'_>, pointer: &mut MapPointer
 
 /// `transformPropertyName` (`nodes/transformPropertyName.ts`): `a` is `"a"`, `[a]` transforms
 /// the expression, literal names transform directly.
+///
+/// This is the table-key half of property mangling (#836): `{ matchState }` and
+/// `{ matchState: x }` both reach here, so a renamed property keeps matching its object literal.
 pub fn transform_property_name(state: &mut State<'_>, name: P<Node>) -> NodeId {
 	if name.kind() == Kind::Identifier {
-		return state.ast.str(name.text());
+		return state.ast.str(state.mangle_name(name.text()));
 	}
 	if tsast::is_computed_property_name(name)
 		&& let Some(expression) = name.expression()

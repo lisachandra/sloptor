@@ -21,6 +21,7 @@ mod loops;
 mod nodemodulespath;
 mod operators;
 mod optionalchain;
+mod propertymangle;
 mod refwalker;
 mod runtimelib;
 mod selectsymlinkpath;

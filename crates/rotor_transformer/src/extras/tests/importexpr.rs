@@ -93,6 +93,9 @@ fn package_import_of_nil_rojo_path_reports_no_rojo_data() {
 		node_modules_path_mapping: NodeModulesPathMapping::default(),
 		project_reference_paths: std::collections::HashMap::new(),
 		node_modules_path: gopath::join(&[&root_text, "node_modules"]),
+		// Empty means "type roots are also the runtime roots", matching a project with no
+		// `rbxts.runtimeRoots` configured.
+		runtime_roots: Vec::new(),
 		type_roots: vec![type_root],
 		use_case_sensitive_file_names: true,
 	}));

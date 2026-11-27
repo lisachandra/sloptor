@@ -31,6 +31,7 @@ mod nodemodulespath;
 mod optionalchain;
 mod pointer;
 mod prelude;
+mod propertymangle;
 mod receivertype;
 mod refwalker;
 mod runtimelib;
@@ -62,6 +63,7 @@ pub use diagservice::DiagService;
 pub use exports::{ExportShape, choose_export_shape};
 pub use macros::FileResolver;
 pub use nodemodulespath::{NodeModulesPathMapping, NodeModulesPathPattern};
+pub use propertymangle::{ExemptionReason, MangleAnalysis, MangleTarget, analyze};
 pub use sourcefile::{header_comment, transform_source_file};
 pub use state::{MultiState, ProjectType, RojoContext, State, StateOptions, TryUses};
 

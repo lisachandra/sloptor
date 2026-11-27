@@ -86,6 +86,8 @@ pub struct ProjectContext {
 	/// Maps each file a transformer reprinted back to the text on disk; empty without transformer
 	/// plugins.
 	pub source_traces: DiagnosticTraces,
+	/// The property-mangling map (original to replacement), empty when mangling is off.
+	pub property_mangles: std::collections::BTreeMap<String, String>,
 }
 
 /// A cancellation flag: Go's `context.Context` for the parts of a build that check it.
@@ -234,6 +236,12 @@ pub struct ProjectOptions {
 	pub native_types: bool,
 	/// The fallback layer of `luauTypes`.
 	pub luau_types: bool,
+	/// The committed `mangle.registry.json` to mangle properties with (#836). Empty means
+	/// mangling is off, which is the default and leaves every project's output unchanged.
+	pub mangle_registry_path: String,
+	/// Where to write the property-mangling analysis as JSON (#836). Empty disables it. This is
+	/// how the project's registry generator learns which names the compiler considers safe.
+	pub mangle_report_path: String,
 	/// The inverse of upstream `optimizedLoops`.
 	pub no_optimized_loops: bool,
 	/// The inverse of upstream `luau`: emit `.lua`.
@@ -596,6 +604,7 @@ pub(crate) fn new_project_context_with_import_context(
 			use_case_sensitive_file_names,
 		},
 		source_traces: DiagnosticTraces::default(),
+		property_mangles: std::collections::BTreeMap::new(),
 	})
 }
 
@@ -898,8 +907,79 @@ pub(crate) fn compile_project_program(
 	let source_files = pipeline.prepared.source_files;
 	let mut pctx = new_project_context(dir, program, opts)?;
 	pctx.source_traces = pipeline.prepared.source_traces;
+
+	/*
+	 * Property mangling (#836): one program-wide pass, before any file transforms. The analysis
+	 * has to see the whole program because a single unresolvable dynamic access anywhere is what
+	 * decides a name is unsafe everywhere.
+	 */
+	apply_property_mangling(&mut pctx, program, opts)?;
+
 	let (outputs, _) = compile_project_source_files(dir, program, &pctx, &source_files, opts)?;
 	Ok(outputs)
+}
+
+/// Runs the property-mangling analysis and installs its map on the project context.
+///
+/// A no-op when mangling is off, which keeps every existing project's output byte-identical.
+///
+/// Two independent duties:
+///
+/// - With `--mangle-report`, writes the analysis out for the project's registry generator. This
+///   runs whether or not a registry exists yet, because it is how the first one gets generated.
+/// - With `--mangle-registry`, applies that registry's committed map.
+pub(crate) fn apply_property_mangling(
+	pctx: &mut ProjectContext,
+	program: &'static Program,
+	opts: &ProjectOptions,
+) -> Result<(), Failure> {
+	let registry_path = Some(&opts.mangle_registry_path).filter(|path| !path.is_empty());
+	let report_path = Some(&opts.mangle_report_path).filter(|path| !path.is_empty());
+	if registry_path.is_none() && report_path.is_none() {
+		return Ok(());
+	}
+
+	let registry = match registry_path {
+		Some(path) => crate::mangle_registry::MangleRegistry::load(path)?,
+		None => crate::mangle_registry::MangleRegistry::default(),
+	};
+
+	let allowlist: std::collections::BTreeSet<String> = registry.exemptions.iter().cloned().collect();
+	let analysis = rotor_transformer::analyze(program, &allowlist);
+
+	if let Some(path) = report_path {
+		let report = crate::mangle_registry::render_report(&analysis);
+		std::fs::write(path, report).map_err(|error| {
+			Failure::bare(Error::message(format!("mangle report: cannot write {path}: {error}")))
+		})?;
+	}
+
+	/*
+	 * No fail-closed branch: an access this pass cannot rewrite exempts the members it could reach
+	 * instead of disabling the whole compilation. That is both narrower and safer — the exemption
+	 * direction cannot break a call site, while blocking would ship an unmangled bundle for a
+	 * program whose only dynamic access is a `Record` assertion.
+	 */
+
+	/*
+	 * The registry's `properties` is the committed map; the analysis says which names are
+	 * eligible. A name must be in both to be rewritten, so a committed map that disagrees with the
+	 * current source cannot mangle something the analysis now considers unsafe — it simply stays
+	 * readable until the registry is regenerated.
+	 */
+	let mut mangles = std::collections::BTreeMap::new();
+	for name in analysis.mangled_names() {
+		if let Some(mangled) = registry.properties.get(name) {
+			mangles.insert(name.to_owned(), mangled.clone());
+		}
+	}
+
+	if mangles.is_empty() {
+		return Ok(());
+	}
+
+	pctx.property_mangles = mangles;
+	Ok(())
 }
 
 /// `projectSourceFiles`: not declarations, not from external libraries or project references,
@@ -1264,6 +1344,7 @@ fn compile_project_source_file(
 			luau_types: pctx.luau_types,
 			no_optimized_loops: opts.no_optimized_loops,
 			skip_semantic_diagnostics: opts.skip_semantic_diagnostics,
+			property_mangles: Some(&pctx.property_mangles),
 		};
 		let mut state = State::new(program, &mut checker, source_file, multi, options);
 		// Macro registration audit (digest §6): the pass's first state built the MacroManager.

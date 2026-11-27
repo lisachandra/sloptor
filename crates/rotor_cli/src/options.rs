@@ -27,6 +27,10 @@ pub struct PartialOptions {
 	pub luau_types: Option<bool>,
 	/// `rbxts.runtimeRoots`: tsconfig-only, so the CLI layer never sets it.
 	pub runtime_roots: Option<Vec<String>>,
+	/// `--mangle-registry`: the committed property-mangling registry (#836).
+	pub mangle_registry: Option<String>,
+	/// `--mangle-report`: where to write the analysis as JSON (#836).
+	pub mangle_report: Option<String>,
 }
 
 impl PartialOptions {
@@ -76,6 +80,10 @@ pub struct MergedOptions {
 	/// `rbxts.runtimeRoots`: tsconfig-only, so it has no CLI flag and no `false` default.
 	pub runtime_roots: Option<Vec<String>>,
 	pub emit_declaration_only: bool,
+	/// The property-mangling registry path (#836); empty means mangling is off.
+	pub mangle_registry: String,
+	/// Where the property-mangling analysis is written (#836); empty disables it.
+	pub mangle_report: String,
 	/// The argv layer of the merge.
 	pub argv: Option<PartialOptions>,
 	pub builders: Option<i64>,
@@ -105,6 +113,8 @@ impl Default for MergedOptions {
 			luau_types: false,
 			runtime_roots: None,
 			emit_declaration_only: false,
+			mangle_registry: String::new(),
+			mangle_report: String::new(),
 			argv: None,
 			builders: None,
 			checkers: None,
@@ -149,6 +159,14 @@ pub fn merge_project_options(base: MergedOptions, layers: &[Option<&PartialOptio
 			if let Some(value) = value {
 				*field = value;
 			}
+		}
+
+		if let Some(path) = &layer.mangle_registry {
+			out.mangle_registry.clone_from(path);
+		}
+
+		if let Some(path) = &layer.mangle_report {
+			out.mangle_report.clone_from(path);
 		}
 	}
 	out
@@ -220,6 +238,8 @@ pub fn project_compile_options(ts_config_path: &str, opts: &MergedOptions) -> Pr
 	compiled.no_optimized_loops = !opts.optimized_loops;
 	compiled.lua_extension = !opts.luau;
 	compiled.luau_types = opts.luau_types;
+	compiled.mangle_registry_path.clone_from(&opts.mangle_registry);
+	compiled.mangle_report_path.clone_from(&opts.mangle_report);
 	compiled.write_only_changed = opts.write_only_changed;
 	compiled.emit_declaration_only = opts.emit_declaration_only;
 	compiled.builders = opts.builders;

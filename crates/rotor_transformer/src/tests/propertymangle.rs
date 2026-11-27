@@ -1,0 +1,281 @@
+//! The property-mangling analysis (#836): which names may be rewritten.
+//!
+//! These pin the two rules that decide whether a rename is safe, at the level the analysis
+//! actually reasons: a name is a candidate only when the pass can see every access to it, and a
+//! declaration it does not own excludes the name. The regression the first test covers was a
+//! shipped build break, not a hypothetical: a nested instance name was renamed out from under
+//! `ReactTemplate.fromInstance`, which resolves children by `.Name` at runtime.
+
+use std::collections::BTreeSet;
+
+use rotor_tsrs::{ProjectOptions, load_project, with_large_stack};
+
+/// A one-file project holding `source`, plus a `.d.ts` holding `declarations`.
+///
+/// The declarations file is what stands in for the generated instance typings: `include` must pick
+/// it up so the analysis treats it as a foreign declaration, exactly as it does in the game build.
+fn with_declarations<R: Send>(
+	declarations: &str,
+	source: &str,
+	test: impl FnOnce(&'static rotor_tsrs::compiler::Program) -> R + Send,
+) -> R {
+	with_package(declarations, None, source, test)
+}
+
+/// [`with_declarations`], optionally also writing a `node_modules/pkg` package.
+///
+/// A package under `node_modules` is the only way to exercise `is_foreign_path`'s first rule: a
+/// `declare module "pkg"` block inside an ordinary source file is *not* foreign, and asserting on
+/// one would test a different thing than the game build hits.
+fn with_package<R: Send>(
+	declarations: &str,
+	package_declarations: Option<&str>,
+	source: &str,
+	test: impl FnOnce(&'static rotor_tsrs::compiler::Program) -> R + Send,
+) -> R {
+	with_large_stack(move || {
+		let directory = tempfile::tempdir().expect("a temporary directory");
+		/*
+		 * No `typeRoots`: these fixtures declare everything they use, so the project needs no
+		 * `@rbxts` types and stays independent of the testdata tree other cases rely on.
+		 */
+		let tsconfig = r#"{
+	"compilerOptions": {
+		"module": "commonjs",
+		"moduleResolution": "Node",
+		"noLib": true,
+		"moduleDetection": "force",
+		"strict": true,
+		"target": "ESNext",
+		"rootDir": "src"
+	},
+	"include": ["src"]
+}"#;
+
+		std::fs::write(directory.path().join("tsconfig.json"), tsconfig).expect("the tsconfig writes");
+		std::fs::create_dir(directory.path().join("src")).expect("the source directory");
+		std::fs::write(directory.path().join("src/instances.d.ts"), declarations).expect("the declarations write");
+		std::fs::write(directory.path().join("src/test.ts"), source).expect("the source writes");
+
+		/*
+		 * A real package shape, not a `declare module` block: `is_foreign_path` keys off the
+		 * `node_modules/` segment of the declaring file's path, which only exists when the package
+		 * is written as one.
+		 */
+		if let Some(package_declarations) = package_declarations {
+			let package_directory = directory.path().join("node_modules/pkg");
+			std::fs::create_dir_all(&package_directory).expect("the package directory");
+			std::fs::write(
+				package_directory.join("package.json"),
+				r#"{ "name": "pkg", "version": "1.0.0", "types": "index.d.ts" }"#,
+			)
+			.expect("the package manifest writes");
+			std::fs::write(package_directory.join("index.d.ts"), package_declarations)
+				.expect("the package declarations write");
+		}
+
+		let root = rotor_support::fsutil::real_path(directory.path()).expect("the directory resolves");
+		let options = ProjectOptions {
+			checkers: Some(1),
+			single_threaded: Some(true),
+			skip_validation: true,
+		};
+		let loaded = load_project(&root.join("tsconfig.json"), &options).expect("the project loads");
+		test(loaded.program)
+	})
+}
+
+/// A generated instance tree, the shape that broke the game build.
+///
+/// `MatchHud: Folder & { BoostGauge: Frame & { BoostInner: Frame & { ValueText: TextLabel } } }`
+/// nests one level per child, which is what the old walker stopped short of.
+const NESTED_INSTANCE_TREE: &str = r#"
+declare interface TextLabel { Text?: string; }
+declare interface Frame { Size?: number; }
+declare interface Folder { Name?: string; }
+
+declare const ReplicatedStorage: {
+	UI: {
+		MatchHud: Folder & {
+			BoostGauge: Frame & {
+				BoostInner: Frame & {
+					ValueText: TextLabel;
+				};
+				DirectChild: TextLabel;
+			};
+		};
+	};
+};
+export { ReplicatedStorage };
+"#;
+
+/// A component whose props are a protocol table resolved by name at runtime.
+const PROTOCOL_SOURCE: &str = r#"
+interface Widget {
+	readonly size: number;
+	readonly templateChildren?: Record<string, unknown>;
+}
+
+export function build(): Widget {
+	return {
+		size: 1,
+		templateChildren: { Inner: { Text: "hi" } },
+	};
+}
+"#;
+
+#[test]
+fn nested_generated_instance_names_are_foreign_declarations() {
+	with_declarations(NESTED_INSTANCE_TREE, PROTOCOL_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+		let exemptions = analysis.exemptions();
+
+		/*
+		 * The names are members of a `.d.ts` the build does not own, so they must never be
+		 * rewritten. Only the outermost level resolved before the walker was fixed, which is what
+		 * left `BoostInner` a candidate while `BoostGauge` was exempt.
+		 */
+		for name in ["BoostInner", "ValueText", "DirectChild", "BoostGauge", "MatchHud"] {
+			assert!(
+				exemptions.contains_key(name),
+				"{name} must be exempt: it names a Roblox Instance, resolved by .Name at runtime"
+			);
+			assert!(!analysis.is_mangled(name), "{name} must not be a candidate");
+		}
+	});
+}
+
+#[test]
+fn a_registry_allowlist_entry_exempts_the_name() {
+	/*
+	 * `templateChildren` is the escape hatch's motivating case. The string lives in prebuilt Luau
+	 * (`childrenSymbol = "templateChildren"`), so no rule in this crate can see it; the registry's
+	 * authored list is the only thing that can hold it back.
+	 */
+	with_declarations(NESTED_INSTANCE_TREE, PROTOCOL_SOURCE, |program| {
+		let mut allowlist = BTreeSet::new();
+		allowlist.insert("templateChildren".to_owned());
+
+		let analysis = crate::analyze(program, &allowlist);
+
+		assert!(
+			!analysis.is_mangled("templateChildren"),
+			"an allowlisted name must not be rewritten"
+		);
+		assert_eq!(
+			analysis
+				.exemptions()
+				.get("templateChildren")
+				.map(|reason| reason.as_str()),
+			Some("allowlisted"),
+		);
+	});
+}
+
+#[test]
+fn an_unlisted_protocol_key_stays_a_candidate() {
+	/*
+	 * The other direction, so the test above cannot pass for the wrong reason: without the
+	 * allowlist entry the same name *is* mangleable. An exemption that fired regardless would
+	 * hide a whole class of real coverage, and the gate in `mangleSentinel.mjs` cannot tell the
+	 * difference.
+	 */
+	with_declarations(NESTED_INSTANCE_TREE, PROTOCOL_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert!(
+			analysis.is_mangled("templateChildren"),
+			"templateChildren is a plain property name; only the allowlist exempts it"
+		);
+	});
+}
+
+/// A spec that satisfies a package interface with an object literal.
+///
+/// This is the shape that broke `centurionAccessConfig.spec`: `CommandContext` is a package
+/// interface, so a fake built as a literal must keep the *declared* spelling of every method the
+/// package's own Luau calls. Renaming a literal key is the write-side twin of renaming a read.
+const FOREIGN_INTERFACE_SOURCE: &str = r#"
+import type { CommandContext } from "pkg";
+
+export function fakeContext(): CommandContext {
+	return {
+		getData: () => "test",
+		reply: (_text: string) => {},
+	} as unknown as CommandContext;
+}
+"#;
+
+/// A package whose interface declares `getData` and `reply`.
+const FOREIGN_INTERFACE_DECLARATIONS: &str = r#"
+export interface CommandContext {
+	getData(): string;
+	reply(text: string): void;
+}
+"#;
+
+#[test]
+fn an_object_literal_key_for_a_foreign_interface_is_exempt() {
+	with_package(
+		NESTED_INSTANCE_TREE,
+		Some(FOREIGN_INTERFACE_DECLARATIONS),
+		FOREIGN_INTERFACE_SOURCE,
+		|program| {
+			let analysis = crate::analyze(program, &BTreeSet::new());
+			let exemptions = analysis.exemptions();
+
+			/*
+			 * The package's prebuilt Luau calls `context:getData()`. A local spelling is only safe
+			 * when the declaration is local too; here it is not.
+			 */
+			for name in ["getData", "reply"] {
+				assert!(
+					exemptions.contains_key(name),
+					"{name} is declared in a package's .d.ts and must keep its spelling"
+				);
+				assert!(!analysis.is_mangled(name), "{name} must not be a candidate");
+			}
+		},
+	);
+}
+
+/// A barrel whose leaf is reached by a walk, plus the dotted path that names it as text.
+///
+/// This is the `serverRole.spec` shape: the path is *built* from runtime keys and compared to a
+/// literal, so mangling the keys renames the left side and not the right.
+const DOTTED_PATH_SOURCE: &str = r#"
+interface Leaf {
+	readonly meta: object;
+}
+
+export const barrel = {
+	authority: {
+		metaless: { nativeAnnouncer: {} as Leaf },
+	},
+};
+
+export const expectedPaths = [
+	"authority.metaless.nativeAnnouncer",
+];
+"#;
+
+#[test]
+fn a_dotted_path_literal_exempts_each_segment() {
+	with_declarations(NESTED_INSTANCE_TREE, DOTTED_PATH_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+		let exemptions = analysis.exemptions();
+
+		/*
+		 * `authority` and `nativeAnnouncer` are exempt for other reasons in the game build; the
+		 * point here is that the *path* rule reaches a segment nothing else would hold back.
+		 * `metaless` is the one this test introduces, so it is the one asserted.
+		 */
+		for name in ["metaless", "authority", "nativeAnnouncer"] {
+			assert!(
+				!analysis.is_mangled(name),
+				"{name} appears in a dotted path literal and must keep its spelling"
+			);
+			assert!(exemptions.contains_key(name), "{name} must be exempt");
+		}
+	});
+}

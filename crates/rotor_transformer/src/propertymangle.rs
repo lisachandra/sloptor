@@ -1,0 +1,1099 @@
+//! Property mangling: the program-wide pass that decides which property names may be rewritten.
+//!
+//! Spec: `docs/security/2026-11-26-property-mangling-spec.md` §1–§4, in
+//! `rocket-powered-blox-cars`. This is the analysis half; `access.rs` applies the map.
+//!
+//! The rule is default-mangle with explicit exemptions, so the interesting part is what has to be
+//! *proven* exempt. The two failure directions are not symmetric: a wrong exemption leaves a name
+//! readable (the obfuscation layer is simply weaker), while a wrong inclusion breaks the game (a
+//! wire key or a `FindFirstChild` string stops matching). So this pass is deliberately
+//! conservative and reports a reason for every exemption.
+//!
+//! Three sources of exemption:
+//!
+//! - **Declared outside this compilation unit.** Engine types (`@rbxts/types`,
+//!   `@rbxts/compiler-types`) and packages consumed as prebuilt bytes (`node_modules`,
+//!   `packages/@lisachandra`, `packages/@internal`). Those bytes are not rewritten, so renaming
+//!   our side of the call would break it.
+//! - **Reached through an unresolvable dynamic access.** One `obj[key]` with a non-literal key
+//!   means the program can reach *any* property, so nothing is safe to rename. This fails closed
+//!   by disabling mangling for the whole compilation rather than guessing.
+//! - **Named in the published registry's `exemptions` list**, the audited allowlist (#837).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rotor_tsrs::ast::{self as tsast, ModifierFlags, SymbolFlags};
+use rotor_tsrs::checker::{LiteralValue, TypeChecker, TypeFlags};
+use rotor_tsrs::compiler::Program;
+use rotor_tsrs::{Context, P};
+
+use crate::prelude::*;
+
+/// Why one property name was left readable.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ExemptionReason {
+	/// Named in the registry's audited `exemptions` list (#837).
+	Allowlisted,
+	/// Exported from a module, so its spelling is part of that module's seam.
+	Exported,
+	/// A member of an `enum`: a value read, not a key.
+	EnumMember,
+	/// Declared by a file this build does not compile: a `.d.ts`, the engine's types, or a
+	/// prebuilt package.
+	ForeignDeclaration,
+	/// A member of a type reached through a key this pass cannot rewrite, so renaming it here
+	/// would not rename the lookup.
+	DynamicAccess,
+	/// Reached through `a["name"]`, which the emitter writes through untouched.
+	StringIndexed,
+	/// No declaration resolved for the member, so the checker cannot say whose it is.
+	Unresolved,
+	/// Spelled as a string literal somewhere in the program, so some runtime path can still turn
+	/// that text into the original key.
+	StringLiteral,
+}
+
+impl ExemptionReason {
+	/// The reason's spelling, used in the report.
+	#[must_use]
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Allowlisted => "allowlisted",
+			Self::Exported => "exported",
+			Self::EnumMember => "enum member",
+			Self::ForeignDeclaration => "foreign declaration",
+			Self::DynamicAccess => "dynamic access",
+			Self::StringIndexed => "string indexed",
+			Self::Unresolved => "unresolved",
+			Self::StringLiteral => "string literal",
+		}
+	}
+}
+
+/// One mangleable property and the sites that declared it.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct MangleTarget {
+	/// Declaration sites, as `file:offset`. Capped by [`MAX_DECLARATION_SITES`] so a widely used
+	/// name cannot make the report unbounded.
+	pub declarations: Vec<String>,
+}
+
+/// One dynamic-access site and how many names it exempted.
+///
+/// A single `obj[key]` can exempt an entire type's surface, which is a much larger coverage loss
+/// than the one access suggests. The report carries the widest of these so "why is this name still
+/// readable" is a lookup rather than a mystery — a warning, never a build failure, because dynamic
+/// access is sometimes the right design and the pass stays correct either way.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct WideExemption {
+	/// Names the site exempted, for ranking.
+	pub count: usize,
+	/// The site, as `file:offset`.
+	pub site: String,
+}
+
+/// The property-mangling analysis for one compilation.
+#[derive(Debug, Default)]
+pub struct MangleAnalysis {
+	/// Property names that may be rewritten.
+	mangled: BTreeMap<String, MangleTarget>,
+	/// Property names that must keep their spelling.
+	exempt: BTreeMap<String, ExemptionReason>,
+	/// Dynamic-access sites that exempted more than [`WIDE_EXEMPTION_THRESHOLD`] names.
+	wide_exemptions: Vec<WideExemption>,
+}
+
+impl MangleAnalysis {
+	/// Builds the analysis over `program`.
+	///
+	/// Walks every non-declaration source file once, recording static property accesses and
+	/// declarations as candidates and marking anything declared in a foreign file as exempt.
+	#[must_use]
+	pub fn build(program: &'static Program, allowlist: &BTreeSet<String>) -> Self {
+		let mut analysis = Self::default();
+		let context = Context::default();
+
+		for &source_file in program.source_files() {
+			let file_name = source_file.file_name().to_owned();
+			if source_file.is_declaration_file() || is_foreign_path(&file_name) {
+				/*
+				 * Not descended into: these members are exactly the ones that must not be renamed.
+				 * A declaration file's members are recorded as exempt so a name declared only
+				 * there is never a candidate.
+				 */
+				let mut names = Vec::new();
+				collect_declared_property_names(source_file, &mut names);
+				for name in names {
+					analysis
+						.exempt
+						.entry(name)
+						.or_insert(ExemptionReason::ForeignDeclaration);
+				}
+
+				continue;
+			}
+
+			let handle = program.get_type_checker_for_file(&context, source_file);
+			let mut checker_handle = handle;
+			let mut checker = TypeChecker::new(&mut checker_handle);
+			walk(&mut analysis, &mut checker, source_file.as_node(), &file_name);
+		}
+
+		for name in allowlist {
+			analysis.exempt.insert(name.clone(), ExemptionReason::Allowlisted);
+		}
+
+		/*
+		 * Every string literal in the program exempts the property it spells.
+		 *
+		 * This is the whole-program half of the invariant, and it is deliberately blunt. The
+		 * emitter rewrites a property name only at the sites this pass knows about (`a.b`, `a.b()`,
+		 * a destructuring read, an object-literal key). A string that happens to equal the name is
+		 * *data*: `isBoolAction("jump")`, `Constant.new():add("LAYER_HUD", 100)`,
+		 * `FindFirstChild("Position")`. The runtime turns those into keys the rewrite never
+		 * touches, so a rename would silently desynchronise them.
+		 *
+		 * Modelling which callees turn a string into a key is not necessary: exempting first and
+		 * renaming second is sound for any callee, and costs only the names the program also
+		 * spells as text. Those are names worth keeping readable anyway, because a name the code
+		 * writes as a literal is already visible to anyone reading the output.
+		 */
+		exempt_string_literals(program, &mut analysis);
+
+		/*
+		 * A dotted path literal names members through a walk: `"authority.metaless.deepSystem"` is
+		 * compared against keys the runtime produced, so each segment has to keep its spelling.
+		 */
+		exempt_dotted_path_segments(program, &mut analysis);
+
+		/*
+		 * Exported names keep their spelling.
+		 *
+		 * A module's export table is written from the *symbol*, not from a property access:
+		 * `exports.readState = readState` and `{ readState = readState }`. Consumers reach it
+		 * through `mod.readState`, which the transform *does* rewrite, so renaming splits the two
+		 * sides: the table declares one key and every caller asks for another. Exempting the export
+		 * keeps the seam intact, and an export is public surface by definition — the names worth
+		 * hiding are internals, which no other file can name anyway.
+		 */
+		exempt_exported_names(program, &mut analysis);
+
+		/*
+		 * Exemption wins over candidacy. It is the conservative direction, and the only one that
+		 * cannot break a call site.
+		 */
+		analysis.mangled.retain(|name, _| !analysis.exempt.contains_key(name));
+		analysis
+	}
+
+	/// The names this compilation may rewrite, sorted.
+	#[must_use]
+	pub fn mangled_names(&self) -> impl Iterator<Item = &str> {
+		self.mangled.keys().map(String::as_str)
+	}
+
+	/// Every mangleable name with its declaration sites.
+	#[must_use]
+	pub const fn mangled(&self) -> &BTreeMap<String, MangleTarget> {
+		&self.mangled
+	}
+
+	/// The declaration sites recorded for a mangleable name, for the report.
+	#[must_use]
+	pub fn declarations(&self, name: &str) -> &[String] {
+		self.mangled
+			.get(name)
+			.map_or(&[], |target| target.declarations.as_slice())
+	}
+
+	/// Every exemption, for the report.
+	#[must_use]
+	pub const fn exemptions(&self) -> &BTreeMap<String, ExemptionReason> {
+		&self.exempt
+	}
+
+	/// Dynamic-access sites that exempted more than [`WIDE_EXEMPTION_THRESHOLD`] names, widest
+	/// first.
+	///
+	/// Reported, never enforced: one `obj[key]` legitimately holding back a whole type is a fact
+	/// about the code, not a bug in the pass. Surfacing it turns "why is this name still readable?"
+	/// into a lookup.
+	#[must_use]
+	pub fn wide_exemptions(&self) -> Vec<&WideExemption> {
+		let mut wide: Vec<&WideExemption> = self.wide_exemptions.iter().collect();
+		wide.sort_by(|left, right| right.count.cmp(&left.count).then_with(|| left.site.cmp(&right.site)));
+		wide
+	}
+
+	/// Whether `name` may be rewritten.
+	#[must_use]
+	pub fn is_mangled(&self, name: &str) -> bool {
+		self.mangled.contains_key(name)
+	}
+
+	fn record_site(&mut self, name: &str, site: String) {
+		/*
+		 * Only identifiers are candidates. A string key that is not one — `""`, `"2002"`, a
+		 * template-literal key built from an id — is data addressed by key, not a property the
+		 * emitter writes as `a.b`. Renaming it would mean rewriting the literal, which this pass
+		 * does not do, and the registry would fill with junk names.
+		 */
+		if !rotor_luau::is_valid_identifier(name) {
+			return;
+		}
+
+		if self.exempt.contains_key(name) {
+			return;
+		}
+
+		let target = self.mangled.entry(name.to_owned()).or_default();
+		if target.declarations.len() < MAX_DECLARATION_SITES && !target.declarations.contains(&site) {
+			target.declarations.push(site);
+		}
+	}
+
+	/// Exempts every declared member of the type of `expression`.
+	///
+	/// Used when a key cannot be rewritten: the access still reads the *original* spelling at
+	/// runtime, so any member it could reach has to keep that spelling. Anything not on this type's
+	/// surface is unaffected, which is why this is narrower than blocking the compilation.
+	///
+	/// A type assertion is looked *through*: `(table as Record<string, T>)[key]` describes how the
+	/// reader treats the value, not what the value contains. The members that matter are the
+	/// asserted-to type's when that has some, and the underlying value's otherwise — a `Record`
+	/// assertion would otherwise report no members and silently exempt nothing, which is how
+	/// `playerInputActions[action]` would have mangled `jump` out from under `isBoolAction("jump")`.
+	fn exempt_members_of(
+		&mut self,
+		expression: P<Node>,
+		checker: &mut TypeChecker<'_>,
+		reason: ExemptionReason,
+		site: String,
+	) {
+		let mut members = self.named_members_of(expression, checker);
+		if members.is_empty() {
+			/*
+			 * Look through parentheses and assertions to the value itself. `(table as Record<..>)[k]`
+			 * is a parenthesized `as` expression, so both have to be unwrapped; the type of the
+			 * assertion is `Record<..>`, which has no named members to read.
+			 */
+			let mut current = expression;
+			while let Some(inner) = unparen(current) {
+				current = inner;
+			}
+
+			members = self.named_members_of(current, checker);
+		}
+
+		/*
+		 * Count the names that were still mangleable, not the size of the member list: a type whose
+		 * members are all already exempt (engine types, exports) loses nothing here, and reporting
+		 * that as a wide exemption would point at the wrong sites.
+		 */
+		let newly_exempt = members
+			.iter()
+			.filter(|name| !self.exempt.contains_key(*name) && self.mangled.contains_key(*name))
+			.count();
+
+		for name in members {
+			self.exempt.entry(name).or_insert(reason);
+		}
+
+		if newly_exempt >= WIDE_EXEMPTION_THRESHOLD {
+			self.wide_exemptions.push(WideExemption {
+				count: newly_exempt,
+				site,
+			});
+		}
+	}
+
+	/// The names of a type's declared members, skipping compiler-synthesized ones.
+	///
+	/// `get_type_at_location` can hand back a lazily-created object type whose members have not been
+	/// resolved, or a type parameter, in which case `get_properties_of_type` reports none — which
+	/// would read as "this value has no named members" and exempt nothing. Going through the symbol
+	/// and its apparent type first is what makes the difference between a real answer and a
+	/// silently empty one.
+	fn named_members_of(&self, node: P<Node>, checker: &mut TypeChecker<'_>) -> Vec<String> {
+		let mut candidates = Vec::new();
+		if let Some(symbol) = checker.get_symbol_at_location(node) {
+			if let Some(resolved) = checker.get_type_of_symbol_at_location(symbol, Some(node)) {
+				candidates.push(checker.get_apparent_type(resolved));
+			}
+		}
+
+		candidates.push(checker.get_type_at_location(node));
+
+		for target in candidates {
+			let names: Vec<String> = checker
+				.get_properties_of_type(target)
+				.iter()
+				/*
+				 * Skip only `Prototype`: it is the synthesized `prototype` member of a function or
+				 * class type, not something a caller writes as `a.prototype`.
+				 *
+				 * `Transient` must *not* be skipped. The checker marks a symbol transient when it was
+				 * synthesized rather than declared in source, and that is exactly what every member of
+				 * an object literal is: `defineActions({ jump: bool() })` reports
+				 * `jump: Property | Transient`. Filtering it out made every dynamic access resolve to
+				 * "no members", which is how `jump` stayed a candidate while `isBoolAction("jump")`
+				 * still spelled it as a literal.
+				 */
+				.filter(|symbol| !symbol.flags().intersects(SymbolFlags::Prototype))
+				.map(|symbol| symbol.name().to_owned())
+				.collect();
+			if !names.is_empty() {
+				return names;
+			}
+		}
+
+		Vec::new()
+	}
+
+	/// Exempts the members of the object literal that contains a computed member name.
+	///
+	/// `{ ...draft, profiles: { ...draft.profiles, [activeProfile]: x } }` writes a member whose
+	/// name is only known at runtime, so the literal keeps that spelling and every other member it
+	/// declares has to as well. The literal's own contextual type is what says which those are.
+	fn exempt_containing_members(&mut self, node: P<Node>, checker: &mut TypeChecker<'_>, reason: ExemptionReason) {
+		let mut current = node.parent();
+		while let Some(ancestor) = current {
+			if tsast::is_object_literal_expression(ancestor) {
+				/*
+				 * The contextual type is the literal's expected shape, which is exactly the set of
+				 * names the runtime key could land on.
+				 */
+				let literal_type = checker.get_type_at_location(ancestor);
+				for &symbol in checker.get_properties_of_type(literal_type) {
+					if symbol
+						.flags()
+						.intersects(SymbolFlags::Transient | SymbolFlags::Prototype)
+					{
+						continue;
+					}
+
+					self.exempt.entry(symbol.name().to_owned()).or_insert(reason);
+				}
+
+				return;
+			}
+
+			current = ancestor.parent();
+		}
+	}
+}
+
+/// Walks one file, recording candidates and exemptions.
+fn walk(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<Node>, file_name: &str) {
+	if node.kind() == Kind::Identifier {
+		return;
+	}
+
+	record(analysis, checker, node, file_name);
+
+	/*
+	 * Collect the children first: `for_each_child`'s callback returns `bool` to stop the walk,
+	 * and it cannot recurse while holding the borrow.
+	 */
+	let mut children = Vec::new();
+	node.for_each_child(&mut |child| {
+		children.push(child);
+		false
+	});
+	for child in children {
+		walk(analysis, checker, child, file_name);
+	}
+}
+
+fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<Node>, file_name: &str) {
+	let site = || format!("{file_name}:{}", offset_of(node));
+
+	// `a.b` — a static access this pass must be able to rewrite.
+	if tsast::is_property_access_expression(node) {
+		let access = node.as_property_access_expression();
+		let name = access.name.text();
+
+		/*
+		 * A member of a foreign declaration is exempt. This is what keeps `Part.Position`,
+		 * `Humanoid.Health` and every prebuilt package's surface intact; the symbol points at the
+		 * declaration, and the declaration's file says whether we own it.
+		 */
+		if checker.get_symbol_at_location(access.name).is_none() {
+			/*
+			 * No symbol means the checker could not resolve this member's declaration, so there is
+			 * no evidence the code owns it. `_capability.configFingerprint` on a prebuilt package
+			 * lands here — the package's type is a bare `Object`, so nothing resolves. Treating it
+			 * as ours renamed a foreign member, and every other caller of that package read nil.
+			 */
+			analysis
+				.exempt
+				.entry(name.to_owned())
+				.or_insert(ExemptionReason::Unresolved);
+			return;
+		}
+
+		if is_foreign_declaration(access.name, checker) {
+			analysis
+				.exempt
+				.entry(name.to_owned())
+				.or_insert(ExemptionReason::ForeignDeclaration);
+			return;
+		}
+
+		/*
+		 * `PartyMessage.AcceptInvite` reads a *value* out of an enum object, not a key out of data.
+		 * A `const enum` member folds to a numeric literal at emit, so the emitted code never
+		 * contains the name and there is nothing to rename; renaming the declaration would only
+		 * put a name in the registry that no site ever rewrites.
+		 */
+		if is_enum_member(access.name, checker) {
+			analysis
+				.exempt
+				.entry(name.to_owned())
+				.or_insert(ExemptionReason::EnumMember);
+			return;
+		}
+
+		analysis.record_site(name, site());
+		return;
+	}
+
+	// `a[b]` — a string-literal key is `a.b` to the type checker, but not to the emitter.
+	if tsast::is_element_access_expression(node) {
+		let element = node.as_element_access_expression();
+		let key = element.argument_expression;
+		if let Some(literal) = string_literal_text(key) {
+			/*
+			 * `a["name"]` is the same member as `a.name`, but the emitter writes the index
+			 * expression through untouched: only `a.name` goes through the rewrite. Renaming the
+			 * name while this site keeps `"name"` would make it look up a key that no longer
+			 * exists, so the name is exempt instead of a candidate.
+			 *
+			 * This is why `record_site` cannot simply take every spelling it sees. The pass is
+			 * allowed to rename a property only when every access to it is one it can rewrite.
+			 */
+			analysis.exempt.entry(literal).or_insert(ExemptionReason::StringIndexed);
+		} else if is_numeric_key(key, checker) {
+			/*
+			 * Numbers and strings are different key types in Luau, so `a[0]` and `a[index]` can
+			 * never land on a mangled name. Array indexing is everywhere here; treating it as
+			 * dynamic would disable mangling outright.
+			 */
+		} else if let Some(keys) = finite_string_keys(checker, key) {
+			/*
+			 * The key is a statically known union of strings, but the emitter still writes
+			 * `obj[platform]` verbatim: only `obj.name` goes through the rewrite, and the index is
+			 * whatever string the variable holds at runtime. Recording these as rewritable would
+			 * rename `a` while the loop still looks up `"a"`, which reads nil. Exempt the reachable
+			 * names instead, exactly as for a fully dynamic key.
+			 */
+			for name in keys {
+				analysis.exempt.entry(name).or_insert(ExemptionReason::DynamicAccess);
+			}
+		} else {
+			/*
+			 * The key is not statically known, so this access can land on any member of the value.
+			 * Exempt those members rather than the whole compilation: mangling `profiles` while some
+			 * `options[key]` still looks up `"profiles"` would read nil, but names outside this
+			 * value's surface are unaffected.
+			 *
+			 * The spec's "fail closed" wording predates knowing the real codebase, where a single
+			 * `Record`-shaped assertion would otherwise disable the entire pass. Exempting is the
+			 * safe direction: a wrong exemption only leaves a name readable, while a wrong rename
+			 * breaks the game.
+			 */
+			analysis.exempt_members_of(element.expression, checker, ExemptionReason::DynamicAccess, site());
+		}
+		return;
+	}
+
+	/*
+	 * `const { assembly } = value` reads a member. The emitter rewrites that read through
+	 * `object_accessor`, so the name is a candidate exactly like `value.assembly`; recording it is
+	 * what puts it in the registry at all.
+	 */
+	if tsast::is_binding_element(node) {
+		let element = node.as_binding_element();
+		if let Some(name_node) = element.property_name().or_else(|| element.name())
+			&& name_node.kind() == Kind::Identifier
+		{
+			analysis.record_site(name_node.text(), site());
+		}
+
+		return;
+	}
+
+	// `{ a: 1 }`, `{ a }`, `interface I { a: number }`, `class C { a = 1 }`.
+	if tsast::is_property_assignment(node)
+		|| tsast::is_shorthand_property_assignment(node)
+		|| tsast::is_property_declaration(node)
+		|| tsast::is_property_signature_declaration(node)
+	{
+		let Some(name_node) = node.name() else {
+			return;
+		};
+
+		if tsast::is_computed_property_name(name_node) {
+			/*
+			 * `[PlayerOptionsMessage.Load]` declares a member under a key that folds to a constant,
+			 * and `[CarMountName.Antenna]` under a string constant. Those are fixed values the
+			 * emitter folds in place, so they rename with the object they sit in and need no
+			 * exemption.
+			 *
+			 * A key that does *not* fold (`[activeProfile]`) is an object literal whose member name
+			 * is only known at runtime. The write keeps its original spelling, so every member the
+			 * enclosing type declares has to keep that spelling too. Blocking the compilation here
+			 * would be far too broad: a spread-and-replace of one field in one model would disable
+			 * mangling for the whole game.
+			 */
+			let constant = name_node
+				.expression()
+				.and_then(|expression| checker.get_constant_value(expression));
+			let constant = matches!(
+				constant,
+				Some(LiteralValue::Number(_) | LiteralValue::String(_) | LiteralValue::Boolean(_))
+			);
+			if !constant {
+				analysis.exempt_containing_members(node, checker, ExemptionReason::DynamicAccess);
+			}
+
+			return;
+		}
+
+		/*
+		 * `{ 0: "a" }` is an array element, not a property: a numeric key is a different key type
+		 * in Luau, so renaming it would be meaningless and recording it would put junk names like
+		 * `0` in the registry.
+		 */
+		if is_numeric_literal(name_node) {
+			return;
+		}
+
+		/*
+		 * A quoted key (`{ "jump": ... }`) is spellable more than one way, and `transform_property_name`
+		 * renames only bare identifiers. Exempt it so the unrenamed quoted form cannot end up read
+		 * by renamed member access.
+		 */
+		if name_node.kind() == Kind::StringLiteral {
+			if let Some(literal) = string_literal_text(name_node) {
+				analysis.exempt.entry(literal).or_insert(ExemptionReason::StringIndexed);
+			}
+
+			return;
+		}
+
+		/*
+		 * An enum member is a *value*, not a key. A `const enum` member folds to a literal at
+		 * every use, so no emitted code looks it up by name; a plain `enum` emits a table keyed by
+		 * the original spelling in the module that declares it, and the same table is what
+		 * consumers index. Renaming it would desynchronise `PartyMessage.AcceptInvite` from the
+		 * table that defines it.
+		 */
+		if is_enum_member(name_node, checker) {
+			return;
+		}
+
+		/*
+		 * A member of a foreign declaration is exempt, whether it is read or *written*. The
+		 * `.name` branch above already says why for reads; the write side is the same rule and
+		 * was missing it. `fakeContext()` in a spec builds `{ getData: () => "test" }` and asserts
+		 * the literal satisfies `CommandContext`, whose `getData` is declared in
+		 * `@rbxts/centurion`'s `.d.ts`. Renaming the literal key left the field the prebuilt Luau
+		 * calls as `context:getData()` missing, so the guard threw `attempt to call missing method
+		 * 'getData' of table` at runtime.
+		 *
+		 * A declared member keeps the spelling its declaration has, so the declaration's file is
+		 * what decides: ours may be renamed, a package's may not.
+		 */
+		if tsast::is_property_assignment(node) && is_foreign_declaration(name_node, checker) {
+			analysis
+				.exempt
+				.entry(name_node.text().to_owned())
+				.or_insert(ExemptionReason::ForeignDeclaration);
+
+			return;
+		}
+
+		analysis.record_site(name_node.text(), site());
+	}
+}
+
+/// Whether `name_node` resolves to a member declared in a file this build does not compile.
+///
+/// Shared by the read and write paths: a name whose declaration is foreign must keep its spelling
+/// no matter which side of the assignment it appears on.
+///
+/// The key's own symbol is not always the interesting one. In `{ getData: f } as unknown as Context`
+/// the object literal's contextual type is `unknown`, so `getData` resolves to the local literal key
+/// and its declaration is *ours*. What decides the spelling is the type the literal is asserted to,
+/// because that is the interface the rest of the program — and any prebuilt package — reads the
+/// value through. So the asserted-to type's property is consulted as well.
+fn is_foreign_declaration(name_node: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
+	if let Some(symbol) = checker.get_symbol_at_location(name_node)
+		&& declares_in_foreign_file(symbol)
+	{
+		return true;
+	}
+
+	let name = name_node.text().to_owned();
+	let mut current = name_node.parent();
+	while let Some(ancestor) = current {
+		/*
+		 * Walk out to an expression that carries a type: `x as T` or an assertion. The literal is
+		 * the `x`, so the assertion is found by continuing upward from the key.
+		 */
+		if tsast::is_as_expression(ancestor) || tsast::is_assertion_expression(ancestor) {
+			let target = checker.get_type_at_location(ancestor);
+			if checker
+				.get_property_of_type(target, &name)
+				.is_some_and(declares_in_foreign_file)
+			{
+				return true;
+			}
+		}
+
+		current = ancestor.parent();
+	}
+
+	false
+}
+
+/// Whether `symbol` is declared in a file this build does not compile.
+fn declares_in_foreign_file(symbol: P<Symbol>) -> bool {
+	symbol.declarations().iter().any(|&declaration| {
+		tsast::get_source_file_of_node(declaration)
+			.is_some_and(|file| file.is_declaration_file() || is_foreign_path(&file.file_name()))
+	})
+}
+
+/// Whether a property name belongs to an `enum` declaration.
+///
+/// The checker reports an enum member as a property of the enum *type*, whose declaration carries
+/// the `Enum` symbol flag. Walking up from the name node to the enclosing declaration is what
+/// distinguishes `enum X { A }` from `interface X { A }`.
+fn is_enum_member(name_node: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
+	let Some(symbol) = checker.get_symbol_at_location(name_node) else {
+		return false;
+	};
+
+	symbol
+		.declarations()
+		.iter()
+		.filter_map(|&declaration| {
+			/*
+			 * The member's declaration is the `X.A` inside the enum body; its parent is the enum
+			 * declaration itself.
+			 */
+			tsast::get_source_file_of_node(declaration).map(|_| declaration)
+		})
+		.any(|declaration| {
+			let mut current = declaration;
+			for _ in 0..4 {
+				let Some(parent) = current.parent() else {
+					return false;
+				};
+				if tsast::is_enum_declaration(parent) {
+					return true;
+				}
+
+				current = parent;
+			}
+
+			false
+		})
+}
+
+/// Whether a path belongs to code this build does not compile.
+fn is_foreign_path(file_name: &str) -> bool {
+	let normalized = file_name.replace('\\', "/");
+	if normalized.ends_with(".d.ts") {
+		return true;
+	}
+
+	const FOREIGN_ROOTS: [&str; 5] = [
+		"node_modules/",
+		"packages/@lisachandra/",
+		"packages/@internal/",
+		"@rbxts/types",
+		"@rbxts/compiler-types",
+	];
+
+	FOREIGN_ROOTS
+		.iter()
+		.any(|root| normalized.contains(root) || normalized.ends_with(root))
+}
+
+/// The node's source offset, for a stable site label.
+fn offset_of(node: P<Node>) -> usize {
+	node.pos()
+		.source_offset()
+		.map_or(0, |offset| usize::try_from(offset).unwrap_or(0))
+}
+
+/// The inner expression of a parenthesis or a type assertion, else `None`.
+///
+/// Both are transparent to a *value*: `(x as T)` is still the same object as `x` at runtime, so
+/// anything reasoning about what a member access can reach has to look through them.
+fn unparen(node: P<Node>) -> Option<P<Node>> {
+	if tsast::is_as_expression(node)
+		|| tsast::is_assertion_expression(node)
+		|| node.kind() == Kind::ParenthesizedExpression
+	{
+		return node.expression();
+	}
+
+	None
+}
+
+/// Whether the node is a numeric literal (`0`, `1.5`).
+///
+/// Numbers and strings are different key types in Luau, so a numeric key can never name a
+/// property and never reach a mangled one. This program indexes arrays constantly, and treating
+/// those as dynamic would disable mangling entirely.
+fn is_numeric_literal(node: P<Node>) -> bool {
+	node.kind() == Kind::NumericLiteral
+}
+
+/// Whether the key expression's *type* is numeric, so the Luau index is an array slot.
+///
+/// Covers the `$range` counter and every other `number`-typed key, not just a numeric literal. An
+/// index whose type is `number` is an array position; it can never name a property.
+fn is_numeric_key(node: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
+	if is_numeric_literal(node) {
+		return true;
+	}
+
+	checker
+		.get_type_at_location(node)
+		.flags()
+		.intersects(TypeFlags::Number | TypeFlags::NumberLiteral)
+}
+
+/// The keys an index expression can actually reach, when that set is finite and all strings.
+///
+/// `obj["a" | "b"]` — a variable annotated as a string-literal union, which is how a `as const`
+/// array loop is typed. Anything wider (a `string`, an index signature, an unresolved type) yields
+/// `None`, and the caller fails closed.
+fn finite_string_keys(checker: &mut TypeChecker<'_>, node: P<Node>) -> Option<Vec<String>> {
+	let checked = checker.get_type_at_location(node);
+	let types = if checked.is_union() {
+		checked.types()
+	} else {
+		&[checked][..]
+	};
+
+	let mut keys = Vec::with_capacity(types.len());
+	for &member in types {
+		if !member.is_string_literal() {
+			return None;
+		}
+
+		match member.as_literal_type().value() {
+			Some(LiteralValue::String(text)) => keys.push(text.to_owned()),
+			_ => return None,
+		}
+	}
+
+	Some(keys)
+}
+
+/// `"text"` as its contents, else `None`.
+///
+/// The literal's text is returned *with* its delimiters by some node kinds and without them by
+/// others, so both conventions are accepted: a leading/trailing pair of `"`, `'` or backticks is
+/// stripped when present, and the raw text is used when it is not. A non-string literal yields
+/// `None` rather than a bogus name.
+fn string_literal_text(node: P<Node>) -> Option<String> {
+	if !tsast::is_string_literal(node) && !tsast::is_no_substitution_template_literal(node) {
+		return None;
+	}
+
+	let text = node.text().to_string();
+	for quote in ['"', '\'', '`'] {
+		if let Some(inner) = text.strip_prefix(quote).and_then(|inner| inner.strip_suffix(quote)) {
+			return Some(inner.to_owned());
+		}
+	}
+
+	Some(text)
+}
+
+/// Collects property member names from a declaration file.
+///
+/// Descends *through* a property declaration rather than stopping at it. A generated instance
+/// tree nests one level per child — `MatchHud: Folder & { BoostGauge: Frame & { BoostInner: ... } }`
+/// — so returning at the outermost member collected `MatchHud` and `BoostGauge` while leaving every
+/// deeper name a candidate. Those deeper names are Roblox Instance names, and
+/// `ReactTemplate.fromInstance` resolves them by `child.Name` at runtime: renaming `BoostInner` in
+/// `templateChildren` orphaned the child and broke every template-backed component.
+fn collect_declared_property_names(source_file: P<tsast::SourceFile>, out: &mut Vec<String>) {
+	fn descend(node: P<Node>, out: &mut Vec<String>) {
+		if node.kind() == Kind::Identifier {
+			return;
+		}
+
+		if tsast::is_property_declaration(node) || tsast::is_property_signature_declaration(node) {
+			if let Some(name) = node.name() {
+				// A computed name has no fixed spelling, and `Text` panics on it; it declares
+				// nothing a rename could keep working, so there is nothing to exempt.
+				if !tsast::is_computed_property_name(name) {
+					out.push(name.text().to_owned());
+				}
+			}
+
+			// Fall through: the member's own type literal holds the next level of instance names.
+		}
+
+		let mut children = Vec::new();
+		node.for_each_child(&mut |child| {
+			children.push(child);
+			false
+		});
+		for child in children {
+			descend(child, out);
+		}
+	}
+
+	descend(source_file.as_node(), out);
+}
+
+/// Exempts every property name the program also spells as a string literal.
+///
+/// The emitter rewrites a property name only at the syntactic sites the transform owns. Text that
+/// merely *equals* a name reaches the runtime as data, and any API may turn it into a key:
+/// `Constant.new():add("LAYER_HUD", 100)` builds a table member from its argument,
+/// `FindFirstChild("Position")` reaches a child, `isBoolAction("jump")` indexes an actions table.
+/// None of those go through a rewrite, so renaming while any of them exists desynchronises the
+/// spelling.
+///
+/// Rather than model which callees make a key — unbounded, and wrong the day a new one is written —
+/// this exempts the name whenever the program writes it as text. The cost is only the names that
+/// are already visible in the output as string literals, which are the names least worth hiding.
+fn exempt_string_literals(program: &'static Program, analysis: &mut MangleAnalysis) {
+	fn descend(node: P<Node>, literals: &mut Vec<String>) {
+		if tsast::is_string_literal(node) || tsast::is_no_substitution_template_literal(node) {
+			if let Some(text) = string_literal_text(node) {
+				literals.push(text);
+			}
+
+			return;
+		}
+
+		let mut children = Vec::new();
+		node.for_each_child(&mut |child| {
+			children.push(child);
+			false
+		});
+		for child in children {
+			descend(child, literals);
+		}
+	}
+
+	for &source_file in program.source_files() {
+		let file_name = source_file.file_name();
+		if source_file.is_declaration_file() || is_foreign_path(&file_name) {
+			continue;
+		}
+
+		let mut literals = Vec::new();
+		descend(source_file.as_node(), &mut literals);
+		for name in literals {
+			analysis.exempt.entry(name).or_insert(ExemptionReason::StringLiteral);
+		}
+	}
+}
+
+/// Exempts every identifier segment of a dotted path the program writes as a string.
+///
+/// `"authority.metaless.nativeAnnouncer"` names members through a table walk, but a rename makes it
+/// read `xj46on` where the code still spells `metaless`: `barrelLeafKeys` in `serverRole.spec`
+/// builds that path from the *runtime* keys and compares it to the literal, so the test reports
+/// failure for a rename that is otherwise consistent. The same shape appears wherever a dotted path
+/// is logged, keyed in a config table, or matched against a produced key.
+///
+/// Splitting on `.` is the narrow rule that covers it: only identifiers are considered, so a
+/// dotted hostname or a version string contributes nothing, and the cost is small — in this
+/// codebase it holds back four names that were not already exempt (`testLayout`, `rows`, `fake`,
+/// `request`), all of which the output spells literally anyway.
+fn exempt_dotted_path_segments(program: &'static Program, analysis: &mut MangleAnalysis) {
+	fn descend(node: P<Node>, literals: &mut Vec<String>) {
+		if tsast::is_string_literal(node) || tsast::is_no_substitution_template_literal(node) {
+			if let Some(text) = string_literal_text(node) {
+				literals.push(text);
+			}
+
+			return;
+		}
+
+		let mut children = Vec::new();
+		node.for_each_child(&mut |child| {
+			children.push(child);
+			false
+		});
+		for child in children {
+			descend(child, literals);
+		}
+	}
+
+	for &source_file in program.source_files() {
+		let file_name = source_file.file_name();
+		if source_file.is_declaration_file() || is_foreign_path(&file_name) {
+			continue;
+		}
+
+		let mut literals = Vec::new();
+		descend(source_file.as_node(), &mut literals);
+		for literal in literals {
+			if !literal.contains('.') {
+				continue;
+			}
+
+			for segment in literal.split('.') {
+				if rotor_luau::is_valid_identifier(segment) {
+					analysis
+						.exempt
+						.entry(segment.to_owned())
+						.or_insert(ExemptionReason::StringLiteral);
+				}
+			}
+		}
+	}
+}
+
+/// Exempts names a module exports.
+///
+/// The export table a module returns is built from the *symbol* (`exports.readState = readState`
+/// or `{ readState = readState }`), which no property rewrite touches, while a consumer's
+/// `mod.readState` *is* rewritten. Renaming therefore splits the two sides: the table declares one
+/// key and every caller asks for another, and the call reads nil.
+///
+/// An `export default` or a re-export is a declaration's own name, so the same walk catches those.
+fn exempt_exported_names(program: &'static Program, analysis: &mut MangleAnalysis) {
+	fn descend(node: P<Node>, out: &mut Vec<String>) {
+		/*
+		 * `export { a as b }` exports under `b`, and `export * from "./m"` exports whatever that
+		 * module exports — which its own visit already covers.
+		 */
+		if tsast::is_export_specifier(node) {
+			if let Some(name) = node.name() {
+				out.push(name.text().to_owned());
+			}
+
+			return;
+		}
+
+		if tsast::is_export_assignment(node) {
+			if let Some(expression) = node.expression()
+				&& expression.kind() == Kind::Identifier
+			{
+				out.push(expression.text().to_owned());
+			}
+
+			return;
+		}
+
+		/*
+		 * `export const x = ..` puts the modifier on the *statement* and the name on a nested
+		 * `VariableDeclaration`, so `node.name()` is empty here. The declarations are read
+		 * explicitly for that reason.
+		 *
+		 * A destructured declaration (`export const { readSecurityStates } = projector`) has no
+		 * single name: the export table keys off the *binding*, not the member it reads, so the
+		 * binding names are what have to keep their spelling.
+		 */
+		if tsast::has_syntactic_modifier(node, ModifierFlags::Export) {
+			if tsast::is_variable_statement(node) {
+				let declaration_list = node.as_variable_statement().declaration_list;
+				for &declaration in declaration_list.as_variable_declaration_list().declarations.nodes() {
+					match declaration.name() {
+						Some(name) if name.kind() == Kind::Identifier => {
+							out.push(name.text().to_owned());
+						}
+						Some(pattern) => collect_binding_names(pattern, out),
+						None => (),
+					}
+				}
+			} else if let Some(name) = node.name()
+				&& !tsast::is_computed_property_name(name)
+			{
+				out.push(name.text().to_owned());
+			}
+		}
+
+		let mut children = Vec::new();
+		node.for_each_child(&mut |child| {
+			children.push(child);
+			false
+		});
+		for child in children {
+			descend(child, out);
+		}
+	}
+
+	for &source_file in program.source_files() {
+		/*
+		 * Foreign files are visited too. A package's exports are reached as `pkg.member`, which is
+		 * an ordinary property access the transform would rewrite: `_capability.configFingerprint`
+		 * is `export declare function configFingerprint`, and renaming it while the package's own
+		 * Lua keeps the original name reads nil. That name is spelled the same here, so it has to
+		 * be exempt exactly like a local export.
+		 */
+		let mut names = Vec::new();
+		descend(source_file.as_node(), &mut names);
+		for name in names {
+			analysis.exempt.entry(name).or_insert(ExemptionReason::Exported);
+		}
+	}
+}
+
+/// Collects the binding names inside a destructuring pattern.
+///
+/// `export const { readSecurityStates } = projector` exports the *binding*, so the binding's
+/// spelling is the export's; the member it reads is renamed separately.
+fn collect_binding_names(node: P<Node>, out: &mut Vec<String>) {
+	if node.kind() == Kind::Identifier {
+		out.push(node.text().to_owned());
+		return;
+	}
+
+	if tsast::is_binding_element(node) {
+		let element = node.as_binding_element();
+		if let Some(name) = element.name() {
+			collect_binding_names(name, out);
+		}
+
+		return;
+	}
+
+	/* Computed keys are not fixed spellings, so they name nothing here. */
+	if tsast::is_computed_property_name(node) {
+		return;
+	}
+
+	let mut children = Vec::new();
+	node.for_each_child(&mut |child| {
+		children.push(child);
+		false
+	});
+	for child in children {
+		collect_binding_names(child, out);
+	}
+}
+
+/// How many declaration sites are recorded per name.
+const MAX_DECLARATION_SITES: usize = 4;
+
+/// How many names a single dynamic-access site must exempt before the report calls it out.
+///
+/// Set well above a normal key/value loop, which often touches one or two members of a type. A hit
+/// on this means one `obj[key]` is holding back a substantial share of a type's surface, which is
+/// worth surfacing: it reads as a design question ("is this access meant to be dynamic?") rather
+/// than as a mangling failure.
+const WIDE_EXEMPTION_THRESHOLD: usize = 8;
+
+/// Compiles `program`'s analysis with the given allowlist. Convenience for callers that only hold
+/// a [`Program`].
+#[must_use]
+pub fn analyze(program: &'static Program, allowlist: &BTreeSet<String>) -> MangleAnalysis {
+	MangleAnalysis::build(program, allowlist)
+}

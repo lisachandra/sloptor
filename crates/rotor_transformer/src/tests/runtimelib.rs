@@ -19,6 +19,9 @@ fn rojo_context(runtime_lib_rbx_path: Option<RbxPath>) -> &'static RojoContext {
 		node_modules_path_mapping: NodeModulesPathMapping::default(),
 		project_reference_paths: std::collections::HashMap::new(),
 		node_modules_path: String::new(),
+		// Empty means "type roots are also the runtime roots", which is what a synthetic
+		// context with no project config has.
+		runtime_roots: Vec::new(),
 		type_roots: Vec::new(),
 		use_case_sensitive_file_names: true,
 	}))

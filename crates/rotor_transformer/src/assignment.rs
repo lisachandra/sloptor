@@ -136,7 +136,14 @@ fn transform_writable_expression_inner(state: &mut State<'_>, node: P<Node>, rea
 		} else {
 			convert_to_indexable_expression(&mut state.ast, expression)
 		};
-		return state.ast.property_access(base, property_access.name.text());
+		/*
+		 * A property *write* is the same member as the read the analysis recorded, so it has to go
+		 * through the same rewrite. Missing this renamed `{ touched: false }` to `{ b4sl0c = false }`
+		 * while leaving `carCacheState.touched = true` untouched, which wrote a key nothing reads.
+		 */
+		return state
+			.ast
+			.property_access(base, state.mangle_name(property_access.name.text()));
 	} else if tsast::is_element_access_expression(node) {
 		let element_access = node.as_element_access_expression();
 		let ordered = ensure_transform_order(state, &[element_access.expression, element_access.argument_expression]);

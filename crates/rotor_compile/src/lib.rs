@@ -32,6 +32,7 @@ pub mod incremental_signature;
 pub mod jecs_native;
 pub mod jecs_rebase;
 pub mod luau_types;
+pub mod mangle_registry;
 pub mod macro_inputs;
 pub mod macrodecl;
 pub mod native_types;
