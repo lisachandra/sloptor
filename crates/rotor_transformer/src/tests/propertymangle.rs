@@ -362,3 +362,109 @@ fn an_engine_method_redeclared_by_a_local_cast_is_exempt() {
 	});
 }
 
+/// A package exposing a macro, an interface the game owns, and a nested shape under it.
+///
+/// This is the `MessageEmitter.create<T>()` shape, which broke four specs at once: the macro bakes
+/// the type's field names into the emitted module as `serializerMetadata`, so those names are data
+/// the transform never rewrites. The nested interface is the part a one-level walk misses — the
+/// emitted schema descends the same way the type does.
+const MACRO_PACKAGE_DECLARATIONS: &str = r#"
+export declare function createEmitter<T>(): void;
+
+export declare function plainUtility<T>(): void;
+"#;
+
+/// The game-side source: one type argument to a foreign macro, one nested interface behind it.
+const MACRO_TYPE_ARGUMENT_SOURCE: &str = r#"
+import { createEmitter } from "pkg";
+
+interface LevelProgress {
+	readonly level: number;
+	readonly xpForNextLevel: number;
+}
+
+interface ProgressionMessage {
+	readonly cadence: number;
+	readonly progress: LevelProgress;
+}
+
+export const emitter = createEmitter<ProgressionMessage>();
+
+export function readCadence(message: ProgressionMessage): number {
+	return message.cadence + message.progress.xpForNextLevel;
+}
+"#;
+
+#[test]
+fn a_type_argument_to_a_foreign_callable_exempts_its_members() {
+	with_package(
+		NESTED_INSTANCE_TREE,
+		Some(MACRO_PACKAGE_DECLARATIONS),
+		MACRO_TYPE_ARGUMENT_SOURCE,
+		|program| {
+			let analysis = crate::analyze(program, &BTreeSet::new());
+			let exemptions = analysis.exemptions();
+
+			/*
+			 * The macro emits `{ { "cadence", ... }, { "progress", ... } }` into the module. Renaming
+			 * `message.cadence` while that table keeps the original spelling makes the serializer read
+			 * nil for a field the schema called required, and it throws from inside the package.
+			 */
+			for name in ["cadence", "progress"] {
+				assert_eq!(
+					exemptions.get(name),
+					Some(&crate::propertymangle::ExemptionReason::MacroTypeArgument),
+					"{name} is a member of a type handed to a foreign macro"
+				);
+				assert!(!analysis.is_mangled(name), "{name} must not be a candidate");
+			}
+
+			/*
+			 * One level is not enough. `serializerMetadata` nests `xpForNextLevel` under
+			 * `progress`, so a walk that stopped at the top-level fields left it renamed while the
+			 * metadata still spelled it.
+			 */
+			for name in ["level", "xpForNextLevel"] {
+				assert!(
+					exemptions.contains_key(name),
+					"{name} is nested under a macro type argument and must keep its spelling"
+				);
+			}
+		},
+	);
+}
+
+/// A local generic: the type argument stays a candidate, because no macro can exist here.
+const LOCAL_GENERIC_SOURCE: &str = r#"
+interface LocalMessage {
+	readonly cadence: number;
+}
+
+function identity<T>(value: T): T {
+	return value;
+}
+
+export const wrapped = identity<LocalMessage>({ cadence: 1 });
+
+export function readCadence(message: LocalMessage): number {
+	return message.cadence;
+}
+"#;
+
+#[test]
+fn a_type_argument_to_a_local_function_stays_a_candidate() {
+	with_package(NESTED_INSTANCE_TREE, None, LOCAL_GENERIC_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		/*
+		 * The rule keys off the callee's declaration being foreign. A local function is expanded by
+		 * nobody, so its type argument carries no baked-in names and the field stays mangleable —
+		 * this is what keeps the exemption from swallowing the whole program.
+		 */
+		assert!(
+			analysis.is_mangled("cadence"),
+			"cadence belongs to a local type argument and must stay a candidate"
+		);
+	});
+}
+

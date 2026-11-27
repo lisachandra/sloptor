@@ -51,6 +51,10 @@ pub enum ExemptionReason {
 	/// Spelled as a string literal somewhere in the program, so some runtime path can still turn
 	/// that text into the original key.
 	StringLiteral,
+	/// Passed as a type argument to a call declared in a file this build does not compile, so a
+	/// macro inside that callable may have reflected over the type and baked its member names
+	/// into its own output as data.
+	MacroTypeArgument,
 }
 
 impl ExemptionReason {
@@ -66,6 +70,7 @@ impl ExemptionReason {
 			Self::StringIndexed => "string indexed",
 			Self::Unresolved => "unresolved",
 			Self::StringLiteral => "string literal",
+			Self::MacroTypeArgument => "macro type argument",
 		}
 	}
 }
@@ -159,6 +164,12 @@ impl MangleAnalysis {
 		 * writes as a literal is already visible to anyone reading the output.
 		 */
 		exempt_string_literals(program, &mut analysis);
+
+		/*
+		 * A type argument handed to a foreign callable may be reflected over by a macro, which bakes
+		 * the type's member names into the emitted module as data this pass never sees.
+		 */
+		exempt_foreign_type_arguments(program, &mut analysis);
 
 		/*
 		 * A dotted path literal names members through a walk: `"authority.metaless.deepSystem"` is
@@ -916,6 +927,177 @@ fn exempt_string_literals(program: &'static Program, analysis: &mut MangleAnalys
 		descend(source_file.as_node(), &mut literals);
 		for name in literals {
 			analysis.exempt.entry(name).or_insert(ExemptionReason::StringLiteral);
+		}
+	}
+}
+
+/// Exempts the members of every type the program hands to a callable declared in a foreign file.
+///
+/// [`exempt_string_literals`] catches the script-supplied names: `isBoolAction("jump")`,
+/// `FindFirstChild("Position")`. It cannot catch the *generated* ones. A macro reflects over its
+/// type argument and emits the member names as a data table, and that table exists in the emitted
+/// output without ever appearing in the program this pass reads:
+///
+/// - `createDataStoreValidator<PlayerDocument>()` (`@lisachandra/platform`) emits a schema literal
+///   at the top of the consuming module, naming every field of `PlayerDocument`.
+/// - `component<T>()` (`@rbxts/matter`) emits a component's field list the same way.
+/// - `MessageEmitter.create<T>()` (`@rbxts/tether`) emits `serializerMetadata`, naming every field
+///   of `T` and its nested shapes, which is what drives wire encoding.
+///
+/// Rewriting the accesses while the baked table keeps the original spelling desynchronises the two:
+/// the serializer looks up a key the payload no longer has, reads nil for a field the schema called
+/// required, and throws from inside a package that this build never touches.
+///
+/// The rule is stated over *where the callable is declared*, not over which callables are macros.
+/// A macro is a function in a prebuilt package — that is what makes it a compile-time expander
+/// rather than a runtime call — so a type argument crossing that boundary is precisely the type a
+/// macro could have reflected over. Recognising the three names instead would be a list that goes
+/// stale the first time a fourth macro is adopted, and it would have to live in the analysis, which
+/// by construction runs before expansion and cannot see macro output anyway.
+///
+/// This over-approximates: a type argument to an ordinary foreign function (a generic utility in a
+/// prebuilt package) is exempted without any macro being involved. That is the safe direction — a
+/// wrong exemption leaves a name readable — and it is narrow in practice, since a foreign generic
+/// applied to one of our interfaces is already rare.
+///
+/// The argument's *type* is read through the checker rather than from the AST, because the shapes
+/// that matter are not always bare references. `component<Components["MatchState"]>("MatchState")`
+/// passes an indexed access into an ambient module declaration, which no `TypeReferenceNode` walk
+/// would resolve; `get_type_at_location` answers for any type node, and the member list is then the
+/// same either way.
+fn exempt_foreign_type_arguments(program: &'static Program, analysis: &mut MangleAnalysis) {
+	for &source_file in program.source_files() {
+		let file_name = source_file.file_name();
+		if source_file.is_declaration_file() || is_foreign_path(&file_name) {
+			continue;
+		}
+
+		let context = Context::background();
+		let handle = program.get_type_checker_for_file(&context, source_file);
+		let mut checker_handle = handle;
+		let mut checker = TypeChecker::new(&mut checker_handle);
+
+		let mut nodes = Vec::new();
+		collect_nodes(source_file.as_node(), &mut nodes);
+
+		for node in nodes {
+			let Some(type_arguments) = call_type_arguments(node) else {
+				continue;
+			};
+
+			/*
+			 * The callee has to live outside this compilation for the macro case to be possible.
+			 * `checker.get_symbol_at_location` answers for the callee expression, and a symbol
+			 * declared only in foreign files is what [`declares_in_foreign_file`] reports.
+			 */
+			let Some(callee) = node.expression() else {
+				continue;
+			};
+
+			if !is_foreign_callable(callee, &mut checker) {
+				continue;
+			}
+
+			for &argument in type_arguments {
+				let target = checker.get_type_at_location(argument);
+
+				exempt_members_deeply(analysis, &mut checker, target, &mut Vec::new());
+			}
+		}
+	}
+}
+
+/// The type-argument list of a call or `new` expression, if it carries one.
+fn call_type_arguments(node: P<Node>) -> Option<&'static [P<Node>]> {
+	if tsast::is_call_expression(node) {
+		return node.as_call_expression().type_arguments().map(|list| list.nodes());
+	}
+
+	if tsast::is_new_expression(node) {
+		return node.as_new_expression().type_arguments().map(|list| list.nodes());
+	}
+
+	None
+}
+
+/// Whether a callee resolves to a declaration outside this compilation.
+///
+/// An imported callee resolves to an *import alias*, whose own declaration is the `import` statement
+/// in our file — so following the alias is what makes `createEmitter<T>()` from a package report
+/// foreign at all. Without it the symbol is local and every real macro reads as ours, which is the
+/// case that matters most: every macro in this repo is imported.
+fn is_foreign_callable(callee: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
+	let name_node = tsast::skip_downwards(callee);
+
+	let Some(symbol) = checker.get_symbol_at_location(name_node) else {
+		return false;
+	};
+
+	let symbol = if symbol.flags().intersects(SymbolFlags::Alias) {
+		checker.get_aliased_symbol(symbol)
+	} else {
+		symbol
+	};
+
+	declares_in_foreign_file(symbol)
+}
+
+/// Every node under `node`, `node` included.
+fn collect_nodes(node: P<Node>, out: &mut Vec<P<Node>>) {
+	out.push(node);
+
+	let mut children = Vec::new();
+	node.for_each_child(&mut |child| {
+		children.push(child);
+		false
+	});
+	for child in children {
+		collect_nodes(child, out);
+	}
+}
+
+/// Exempts a type's members and, recursively, the members of every type they lead to.
+///
+/// A macro bakes the *whole* shape, not one level of it. `serializerMetadata` for
+/// `PublicProgressionProjection` spells `history`, then `entries` under it, then `arenaId`,
+/// `completedAtMs` and the rest under that — so exempting only the top-level fields leaves
+/// `xpForNextLevel` inside `PublicLevelProgress` renamed while the metadata still reads it. The
+/// walk has to follow the same nesting the emitted table has.
+///
+/// `visited` breaks cycles (`TreeNode { children: TreeNode[] }`) and also keeps shared types from
+/// being walked once per reference. Only our own declarations are descended into: a foreign type's
+/// members are exempt already, from the declaration-file scan.
+fn exempt_members_deeply(
+	analysis: &mut MangleAnalysis,
+	checker: &mut TypeChecker<'_>,
+	target: P<Type>,
+	visited: &mut Vec<String>,
+) {
+	let key = format!("{target:?}");
+	if visited.contains(&key) {
+		return;
+	}
+
+	visited.push(key);
+
+	for &symbol in checker.get_properties_of_type(target) {
+		if symbol.flags().intersects(SymbolFlags::Prototype) {
+			continue;
+		}
+
+		analysis
+			.exempt
+			.entry(symbol.name().to_owned())
+			.or_insert(ExemptionReason::MacroTypeArgument);
+
+		if declares_in_foreign_file(symbol) {
+			continue;
+		}
+
+		let nested = checker.get_type_of_symbol_at_location(symbol, None);
+		if let Some(nested) = nested {
+			let nested = checker.get_apparent_type(nested);
+			exempt_members_deeply(analysis, checker, nested, visited);
 		}
 	}
 }
