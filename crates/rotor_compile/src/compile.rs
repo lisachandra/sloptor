@@ -222,7 +222,11 @@ pub fn compile_file_detailed_with_options(
 			"compile: source file not in program: {file_path}"
 		))));
 	};
-	let pipeline = prepare_compile_pipeline(&dir, program, &[source_file], &opts.overlays, opts)?;
+	/*
+	 * No property map: this path compiles one source file outside a project build, and mangling is
+	 * a project-wide decision — proving a name safe needs the whole program.
+	 */
+	let pipeline = prepare_compile_pipeline(&dir, program, &[source_file], &opts.overlays, opts, None)?;
 	let program = pipeline.prepared.program;
 	let source_file = pipeline.prepared.source_files[0];
 

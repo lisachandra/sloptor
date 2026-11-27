@@ -106,12 +106,21 @@ pub(crate) fn build_many_macro(
 		if is_undefined_as_never(expression) {
 			continue;
 		}
+		/*
+		 * The key here is a *member name the macro reflected over*, not a name the author wrote:
+		 * `Modding.Many<SerializerMetadata<T>>` becomes `{ "inviteNonce" = .. }`. It therefore has
+		 * to be renamed exactly like the property accesses that read the payload, or the schema
+		 * describes a field the code no longer has (#849). The decision is the compiler's — made by
+		 * the analysis, long before this macro ran — and this asks for it rather than deciding.
+		 */
+		let key = match &runtime.property_renamer {
+			Some(rename) => rename(&property.name),
+			None => property.name.clone(),
+		};
 		properties.push(
 			state.factory.new_property_assignment(
 				None,
-				state
-					.factory
-					.new_string_literal(alloc(&property.name), TokenFlags::None),
+				state.factory.new_string_literal(alloc(&key), TokenFlags::None),
 				None,
 				None,
 				expression,

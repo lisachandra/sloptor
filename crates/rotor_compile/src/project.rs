@@ -911,8 +911,22 @@ pub(crate) fn compile_project_program(
 	 * file silently becomes a candidate — the unsafe direction. The original program is the full
 	 * set the user wrote, which is the only stable input.
 	 */
+	/*
+	 * Computed before the pipeline on purpose, and handed to it: a macro that bakes a member name
+	 * into a schema table needs the same rename the code reading that table gets, and the analysis
+	 * can only run on the original program (#849). Passing it in is what lets the macro step
+	 * cooperate without learning anything about mangling itself — it asks for a replacement the
+	 * compiler already decided on.
+	 */
 	let mangling = apply_property_mangling(program, opts)?;
-	let pipeline = prepare_compile_pipeline(dir, program, &source_files, &opts.overlays, opts)?;
+	let pipeline = prepare_compile_pipeline(
+		dir,
+		program,
+		&source_files,
+		&opts.overlays,
+		opts,
+		mangling.as_ref().map(PropertyMangling::mangles),
+	)?;
 	let program = pipeline.prepared.program;
 	let source_files = pipeline.prepared.source_files;
 	let mut pctx = new_project_context(dir, program, opts)?;
@@ -1028,6 +1042,13 @@ pub(crate) fn apply_property_mangling(
 /// The map [`apply_property_mangling`] produced, ready to install on a project context.
 pub(crate) struct PropertyMangling {
 	mangles: std::collections::BTreeMap<String, String>,
+}
+
+impl PropertyMangling {
+	/// The committed map itself, for a consumer that has to rename a name it did not write.
+	pub(crate) fn mangles(&self) -> &std::collections::BTreeMap<String, String> {
+		&self.mangles
+	}
 }
 
 /// Installs a [`PropertyMangling`] on the project context that emits this build.

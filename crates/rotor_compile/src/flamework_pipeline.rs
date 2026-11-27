@@ -59,15 +59,28 @@ const DIRTY_FLAMEWORK_INCREMENTAL_STATE: &str =
 	"Flamework cannot be built in a dirty environment, please delete your tsbuildinfo";
 
 /// `prepareCompilePipeline`
+///
+/// `property_mangles` is the committed map, already computed against the *original* program. It is
+/// threaded here only so a macro that bakes a member name into a schema can ask for the same
+/// replacement the code reading that schema gets (#849).
 pub(crate) fn prepare_compile_pipeline(
 	dir: &str,
 	program: &'static Program,
 	source_files: &[P<SourceFile>],
 	overlays: &BTreeMap<String, String>,
 	opts: &ProjectOptions,
+	property_mangles: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<CompilePipelineResult, Failure> {
 	let pipeline = prepare_flamework_pipeline(dir, program, opts)?;
-	run_compile_pipeline_with_options(dir, program, source_files, overlays, pipeline.as_ref(), opts)
+	run_compile_pipeline_with_options(
+		dir,
+		program,
+		source_files,
+		overlays,
+		pipeline.as_ref(),
+		opts,
+		property_mangles,
+	)
 }
 
 /// `prepareFlameworkPipeline`: `None` with Flamework off.
@@ -157,6 +170,7 @@ pub(crate) fn run_compile_pipeline_with_options(
 	overlays: &BTreeMap<String, String>,
 	pipeline: Option<&FlameworkPipeline>,
 	opts: &ProjectOptions,
+	property_mangles: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<CompilePipelineResult, Failure> {
 	let cancel = opts.context.as_ref();
 	let base = transformer_host_for(opts);
@@ -216,7 +230,13 @@ pub(crate) fn run_compile_pipeline_with_options(
 		current_files = prepared.source_files;
 		traces = prepared.source_traces;
 	}
-	let mut prepared = apply_native_flamework_transform(program, &current_files, &traces, pipeline)?;
+	let mut prepared = apply_native_flamework_transform(
+		program,
+		&current_files,
+		&traces,
+		pipeline,
+		property_mangles,
+	)?;
 	if !std::ptr::eq(program, original) && !std::ptr::eq(program, prepared.program) {
 		release_transformed_checkers(program);
 	}
@@ -422,10 +442,18 @@ pub(crate) fn apply_native_flamework_transform(
 	source_files: &[P<SourceFile>],
 	traces: &DiagnosticTraces,
 	pipeline: &FlameworkPipeline,
+	property_mangles: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<PreparedTransformerProgram, Failure> {
 	let config_path = program.options().config_file_path.clone();
 	let stop = log_stage_named(&config_path, "native Flamework transform");
-	let result = native_flamework_transform(&config_path, program, source_files, traces, pipeline);
+	let result = native_flamework_transform(
+		&config_path,
+		program,
+		source_files,
+		traces,
+		pipeline,
+		property_mangles,
+	);
 	stop();
 	result
 }
@@ -436,6 +464,7 @@ fn native_flamework_transform(
 	source_files: &[P<SourceFile>],
 	traces: &DiagnosticTraces,
 	pipeline: &FlameworkPipeline,
+	property_mangles: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<PreparedTransformerProgram, Failure> {
 	let stop_checker = log_stage_named(config_path, "native Flamework checker");
 	let mut checker = program.get_type_checker(&rotor_tsrs::Context::default());
@@ -447,13 +476,28 @@ fn native_flamework_transform(
 	let skip_unchanged = pipeline.config.skip_unchanged_files;
 	let stop_visit = log_stage_named(config_path, "native Flamework visit and print");
 	let mut project = lock(&pipeline.project);
+	/*
+	 * A macro that reflects over a type and bakes the member names into a table is emitting
+	 * property keys, so it needs the same rename the accesses get. Handing it a function keeps the
+	 * macro step ignorant of mangling: it asks for a replacement, and the compiler remains the one
+	 * that decided which names may move (#849).
+	 */
+	let macro_runtime = property_mangles.filter(|mangles| !mangles.is_empty()).map(|mangles| {
+		let mangles = mangles.clone();
+		rotor_flamework::MacroRuntime {
+			property_renamer: Some(std::rc::Rc::new(move |name: &str| {
+				mangles.get(name).cloned().unwrap_or_else(|| name.to_owned())
+			})),
+			..rotor_flamework::MacroRuntime::default()
+		}
+	});
 	let result = rotor_flamework::transform(rotor_flamework::TransformInput {
 		program,
 		checker: &mut checker,
 		files: source_files.to_vec(),
 		project: &mut project,
 		analyses: Vec::new(),
-		macro_runtime: None,
+		macro_runtime,
 		print: Some(Box::new(move |metadata: &rotor_flamework::SourceMetadata| {
 			if skip_unchanged && !metadata.changed() {
 				return Ok(None);

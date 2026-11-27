@@ -435,6 +435,8 @@ fn build_after_copy(
 		pipeline_opts.declaration_prefetch =
 			DeclarationPrefetch::new(original_program, Some(&selected_paths), opts.timings.clone());
 	}
+	// The declaration stage emits from the original program and applies no property map; only the
+	// project build, which has the analysis, needs it.
 	let pipeline = run_compile_pipeline_with_options(
 		dir,
 		program,
@@ -442,6 +444,7 @@ fn build_after_copy(
 		&opts.overlays,
 		native_pipeline,
 		&pipeline_opts,
+		None,
 	)?;
 	let flamework_project = pipeline.flamework_project;
 	let prepared = pipeline.prepared;

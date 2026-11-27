@@ -265,6 +265,8 @@ pub(crate) fn default_flamework_macro_runtime() -> MacroRuntime {
 		uuid: Some(Rc::new(new_uuid_v4)),
 		random_index: Some(Rc::new(flamework_macro_random_index)),
 		build_guard: Some(build_flamework_guard_for_macro),
+		/* No renamer by default: the compiler installs one only when a registry is in play. */
+		property_renamer: None,
 	}
 }
 

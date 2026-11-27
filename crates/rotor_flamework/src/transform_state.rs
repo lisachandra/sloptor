@@ -220,6 +220,13 @@ pub(crate) fn new_transform_state_base<'a>(
 		if custom.build_guard.is_some() {
 			runtime.build_guard = custom.build_guard;
 		}
+		/*
+		 * Never replaced by a default: when the compiler supplies no renamer, mangling is off and
+		 * the macro bakes the original spelling, which is exactly the previous behaviour.
+		 */
+		if custom.property_renamer.is_some() {
+			runtime.property_renamer.clone_from(&custom.property_renamer);
+		}
 	}
 	let emit_context = new_emit_context();
 	let factory = emit_context.factory.as_node_factory().clone();

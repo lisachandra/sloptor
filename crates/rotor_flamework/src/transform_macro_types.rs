@@ -67,7 +67,16 @@ pub type GuardBuilder = fn(&mut TransformState<'_>, P<Node>, P<Type>) -> Result<
 /// `MacroRuntime.RandomIndex`
 pub type RandomIndex = Rc<dyn Fn(usize) -> Result<usize, Error>>;
 
-/// `MacroRuntime`: the macros' random inputs and guard builder, replaceable for tests.
+/// The replacement spelling for a property name, if this build renames it.
+///
+/// The compiler owns *which* names may move — that decision is made by the analysis, before any
+/// macro runs — and the project owns *what they become*. A macro that bakes a member name into a
+/// table is producing a property key like any other, so it asks this rather than deciding.
+/// Returns the original when mangling is off, so a caller applies it unconditionally.
+pub type PropertyRenamer = Rc<dyn Fn(&str) -> String>;
+
+/// `MacroRuntime`: the macros' random inputs, guard builder and property renamer, replaceable for
+/// tests.
 #[derive(Clone, Default)]
 pub struct MacroRuntime {
 	/// `UUID`
@@ -76,6 +85,8 @@ pub struct MacroRuntime {
 	pub random_index: Option<RandomIndex>,
 	/// `BuildGuard`
 	pub build_guard: Option<GuardBuilder>,
+	/// Applied to every member name a macro bakes into a schema table (#849).
+	pub property_renamer: Option<PropertyRenamer>,
 }
 
 impl std::fmt::Debug for MacroRuntime {
