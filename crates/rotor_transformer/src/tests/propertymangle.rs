@@ -914,3 +914,104 @@ fn an_unmarked_sibling_still_mangles() {	/*
 		);
 	});
 }
+
+const ANCHORED_MARKER_SOURCE: &str = r#"
+/** @anchored */
+interface StoredRecord {
+	readonly leaseOwner: string;
+	readonly expiresAt: number;
+}
+
+interface TeleportPayload {
+	/** @anchored */
+	readonly sessionReference: string;
+	readonly launchAttempt: number;
+}
+
+export function read(record: StoredRecord, payload: TeleportPayload): number {
+	return record.expiresAt + payload.launchAttempt + record.leaseOwner.size() + payload.sessionReference.size();
+}
+"#;
+
+#[test]
+fn an_at_anchored_marker_anchors_the_declaration() {
+	with_declarations(NESTED_INSTANCE_TREE, ANCHORED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert!(
+			analysis.anchored_names().contains("sessionReference"),
+			"a member marked @anchored is mangled from a fixed seed, not the release seed"
+		);
+	});
+}
+
+#[test]
+fn an_at_anchored_marker_on_the_interface_anchors_its_members() {
+	with_declarations(NESTED_INSTANCE_TREE, ANCHORED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert!(
+			analysis.anchored_names().contains("leaseOwner"),
+			"a member of an @anchored interface is anchored without repeating the marker"
+		);
+		assert!(
+			analysis.anchored_names().contains("expiresAt"),
+			"every member of the marked interface is anchored, not just the first"
+		);
+	});
+}
+
+#[test]
+fn an_anchored_name_is_still_mangled() {
+	with_declarations(NESTED_INSTANCE_TREE, ANCHORED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		/*
+		 * The whole point of the marker is stability, not readability. Routing it through the
+		 * exemption list instead would make a cross-server field readable to a decompiler in
+		 * exchange for a problem the seed can solve on its own.
+		 */
+		assert!(
+			analysis.is_mangled("leaseOwner"),
+			"anchoring changes the seed, never the candidacy: the name must still be rewritten"
+		);
+		assert!(
+			!analysis.exemptions().contains_key("leaseOwner"),
+			"an anchored name is not an exemption and must not appear in the exemption report"
+		);
+	});
+}
+
+#[test]
+fn an_unmarked_member_of_an_anchored_interface_shape_is_not_anchored() {
+	with_declarations(NESTED_INSTANCE_TREE, ANCHORED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		assert!(
+			!analysis.anchored_names().contains("launchAttempt"),
+			"a sibling of a marked member in an unmarked interface stays on the release seed"
+		);
+		assert!(
+			analysis.is_mangled("launchAttempt"),
+			"not being anchored does not make it exempt"
+		);
+	});
+}
+
+#[test]
+fn an_anchored_name_is_anchored_only_while_it_is_a_candidate() {
+	with_declarations(NESTED_INSTANCE_TREE, ANCHORED_MARKER_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		/*
+		 * An exempt name never reaches the registry, so reporting it as anchored would make the
+		 * generator derive a replacement nothing uses. The two lists are disjoint by construction.
+		 */
+		for name in analysis.anchored_names() {
+			assert!(
+				analysis.is_mangled(name),
+				"{name} is anchored but not a candidate: the report would carry a dead entry"
+			);
+		}
+	});
+}

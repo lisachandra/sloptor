@@ -152,9 +152,18 @@ pub fn render_report(analysis: &rotor_transformer::MangleAnalysis) -> String {
 		})
 		.collect();
 
+	/*
+	 * Names whose replacement must not rotate with the release (#854). Separate from both lists
+	 * above: they are candidates — still mangled — but their replacement has to derive from a
+	 * fixed input, so the generator needs to be told which ones without re-deriving that judgement
+	 * from the source.
+	 */
+	let anchored: Vec<&str> = analysis.anchored_names().iter().map(String::as_str).collect();
+
 	let report = serde_json::json!({
 		"candidates": candidates,
 		"exemptions": exemptions,
+		"anchored": anchored,
 		"wideExemptions": wide_exemptions,
 		"allowlistConflicts": allowlist_conflicts,
 	});

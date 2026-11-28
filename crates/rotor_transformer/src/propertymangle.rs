@@ -159,6 +159,12 @@ pub struct MangleAnalysis {
 	mangled: BTreeMap<String, MangleTarget>,
 	/// Property names that must keep their spelling.
 	exempt: BTreeMap<String, ExemptionReason>,
+	/// Names that may be rewritten, but only to a value that does not change between releases.
+	///
+	/// Not an exemption: the name is still mangled, and still unreadable at decompile time. What
+	/// it changes is which seed the registry derives the replacement from. See
+	/// [`MangleAnalysis::anchored_names`].
+	anchored: BTreeSet<String>,
 	/// Dynamic-access sites that exempted more than [`WIDE_EXEMPTION_THRESHOLD`] names.
 	wide_exemptions: Vec<WideExemption>,
 	/// The registry's audited allowlist, kept so an exemption can be checked against it as the
@@ -271,6 +277,15 @@ impl MangleAnalysis {
 		 * cannot break a call site.
 		 */
 		analysis.mangled.retain(|name, _| !analysis.exempt.contains_key(name));
+
+		/*
+		 * Anchoring is read last, and only over what survived: a name that is exempt never reaches
+		 * the registry, so it is not anchored — `@persisted` already stops it moving, and reporting
+		 * it in both lists would make the registry script derive a replacement it will not use.
+		 */
+		collect_anchored_names(program, &mut analysis);
+		analysis.anchored.retain(|name| analysis.mangled.contains_key(name));
+
 		analysis
 	}
 
@@ -298,6 +313,34 @@ impl MangleAnalysis {
 	#[must_use]
 	pub const fn exemptions(&self) -> &BTreeMap<String, ExemptionReason> {
 		&self.exempt
+	}
+
+	/// Names that must mangle to a value stable across releases, sorted.
+	///
+	/// A name crosses a release boundary when one process writes it and a different process — one
+	/// that may be running a different release — reads it. On Roblox that is **not** the client:
+	/// a client always runs its server's place version, so a replicated payload is rebuilt from the
+	/// same registry on both sides. It is the server-to-server transports:
+	///
+	/// - `MemoryStoreService`, where every server in the cluster reads every other server's records
+	///   (the session record's lease fields).
+	/// - `TeleportData` / `GetJoinData`, where the reader is a different place, and therefore
+	///   unconditionally a different process.
+	///
+	/// Such a name is still a candidate: the point is to hide it, not to keep it readable. But its
+	/// replacement has to be derived from something that does not move, because the registry's own
+	/// seed is `hash(releaseVersion)` — rotating names on every release is the feature, and it is
+	/// precisely wrong for a value another process is holding. So the registry derives these from a
+	/// fixed input instead, and a name marked `@anchored` keeps the same mangled spelling across
+	/// releases while remaining opaque.
+	///
+	/// Exempting them instead would be simpler and wrong in the other direction: `@persisted` is the
+	/// answer for a value a *past* release wrote (a DataStore document, where renaming means
+	/// migration). This is the answer for a value a *concurrent* release wrote, where there is
+	/// nothing to migrate and the name simply must not move.
+	#[must_use]
+	pub const fn anchored_names(&self) -> &BTreeSet<String> {
+		&self.anchored
 	}
 
 	/// Allowlisted names the analysis also exempted for an unresolvable access, by name.
@@ -1286,6 +1329,20 @@ fn has_persisted_marker(declaration: P<Node>) -> bool {
 	has_bare_tag(declaration, "persisted")
 }
 
+/// Whether `declaration` carries `/** @anchored */`.
+///
+/// A name that crosses a *concurrent* release boundary rather than a past one: written to
+/// `MemoryStoreService` and read by another server, or carried in `TeleportData` and read in
+/// another place. Servers in a rolling deploy run different releases, so a name whose replacement
+/// rotates with `hash(releaseVersion)` stops matching between the writer and the reader (#854).
+///
+/// Unlike `@persisted`, the name is still mangled. The marker is what tells the registry to derive
+/// that mangled spelling from a fixed input instead of the release seed, so it stays opaque but
+/// stops moving.
+fn has_anchored_marker(declaration: P<Node>) -> bool {
+	has_bare_tag(declaration, "anchored")
+}
+
 /// Whether the nearest enclosing interface declaration carries a bare `@<tag_name>` tag.
 ///
 /// Spec §1 allows the `@public` marker "on the declaration, or an `@public` tag in the containing
@@ -1492,6 +1549,57 @@ fn exempt_dotted_path_segments(program: &'static Program, analysis: &mut MangleA
 				}
 			}
 		}
+	}
+}
+
+/// Records the declarations that crossed a concurrent release boundary, so the registry can derive
+/// their replacement from a fixed input (#854).
+///
+/// The walk has to be whole-program and declaration-only, for the same reason
+/// [`exempt_exported_names`] is: the marker lives on the *declaration*, and the sites that read the
+/// value are ordinary property accesses whose spelling says nothing about where the value travels.
+/// A field of a record written to `MemoryStoreService` is read as `record.leaseOwner` from a dozen
+/// places, none of which knows that another server wrote it.
+///
+/// A marked interface anchors its members, matching `@public` and `@persisted`: the decision is
+/// about a shape — one record, one payload — not one field at a time, and repeating the marker on
+/// every member of a stored record is a place to forget it.
+fn collect_anchored_names(program: &'static Program, analysis: &mut MangleAnalysis) {
+	fn descend(node: P<Node>, out: &mut Vec<String>, node_anchored: bool) {
+		/*
+		 * An interface's marker applies to its members, so it is carried down rather than compared
+		 * at each member. `node_anchored` starts false at the file and is set by the declaration
+		 * that introduces the shape; a nested interface with its own (absent) marker does not
+		 * clear it, because the enclosing shape is still the one that crosses the boundary.
+		 */
+		let anchored = node_anchored || has_anchored_marker(node);
+
+		if anchored
+			&& (tsast::is_property_signature_declaration(node) || tsast::is_property_declaration(node))
+			&& let Some(name_node) = node.name()
+			&& name_node.kind() == Kind::Identifier
+		{
+			out.push(name_node.text().to_owned());
+		}
+
+		let mut children = Vec::new();
+		node.for_each_child(&mut |child| {
+			children.push(child);
+			false
+		});
+		for child in children {
+			descend(child, out, anchored);
+		}
+	}
+
+	for &source_file in program.source_files() {
+		if source_file.is_declaration_file() || is_foreign_path(source_file.file_name()) {
+			continue;
+		}
+
+		let mut names = Vec::new();
+		descend(source_file.as_node(), &mut names, false);
+		analysis.anchored.extend(names);
 	}
 }
 
