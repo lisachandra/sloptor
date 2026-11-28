@@ -192,6 +192,7 @@ fn transform_uses_supplied_macro_runtime_for_controlled_uuid_and_shuffle() {
 				Ok(0)
 			})),
 			build_guard: None,
+			..MacroRuntime::default()
 		};
 		let result = transform(TransformInput {
 			program,

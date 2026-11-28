@@ -246,6 +246,7 @@ pub(super) fn task7_runtime() -> MacroRuntime {
 		uuid: Some(Rc::new(|| Ok("00000000-0000-4000-8000-000000000004".to_owned()))),
 		random_index: Some(Rc::new(|_| Ok(0))),
 		build_guard: None,
+		..MacroRuntime::default()
 	}
 }
 
@@ -343,6 +344,7 @@ pub(super) fn lower_task7_files(root: &Path, project: &Project) {
 					format!("{root_text}/node_modules/@flamework"),
 				],
 				use_case_sensitive_file_names: program.use_case_sensitive_file_names(),
+				runtime_roots: Vec::new(),
 			});
 		let mut checker = program.get_type_checker_for_file(&context, source);
 		let mut multi = rotor_transformer::MultiState::new();
