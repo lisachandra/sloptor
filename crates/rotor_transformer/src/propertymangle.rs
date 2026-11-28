@@ -693,10 +693,24 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 	 * `const { assembly } = value` reads a member. The emitter rewrites that read through
 	 * `object_accessor`, so the name is a candidate exactly like `value.assembly`; recording it is
 	 * what puts it in the registry at all.
+	 *
+	 * The member is `propertyName ?? name`, which is the emitter's own rule: `let name_or_prop =
+	 * prop.unwrap_or(name)` (`expressions/bindingobject.rs:47`). Shorthand `{ assembly }` reads the
+	 * member of that name, and `{ assembly: local }` reads `assembly` while binding `local`.
+	 *
+	 * An **array** element is different: `const [, h] = hash.split(...)` binds a position, so its
+	 * `name()` is a fresh local and no member is read. Taking the fallback there put a
+	 * one-character local into the registry as a property, where it collided with darklua's
+	 * minified locals and made the sentinel report a leak that never happened (`h` → `ow515p`,
+	 * #847). So the pattern's kind decides, not the element's shape.
 	 */
 	if tsast::is_binding_element(node) {
 		let element = node.as_binding_element();
-		if let Some(name_node) = element.property_name().or_else(|| element.name())
+		let in_object_pattern = node
+			.parent()
+			.is_some_and(|parent| tsast::is_object_binding_pattern(parent));
+		if in_object_pattern
+			&& let Some(name_node) = element.property_name().or_else(|| element.name())
 			&& name_node.kind() == Kind::Identifier
 		{
 			analysis.record_site(name_node.text(), site());

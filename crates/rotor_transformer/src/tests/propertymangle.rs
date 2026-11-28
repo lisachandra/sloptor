@@ -1015,3 +1015,60 @@ fn an_anchored_name_is_anchored_only_while_it_is_a_candidate() {
 		}
 	});
 }
+
+/// An array-destructuring element binds a position, never a member.
+const ARRAY_DESTRUCTURE_SOURCE: &str = r#"
+export function channelName(parts: ReadonlyArray<string>): string {
+	const [, h] = parts;
+	return h;
+}
+"#;
+
+#[test]
+fn an_array_destructuring_element_is_not_a_property_candidate() {
+	with_declarations("", ARRAY_DESTRUCTURE_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		/*
+		 * `const [, h] = parts` reads `parts[1]`; `h` is a fresh local, so no table field is
+		 * involved and the name must never reach the registry. It did, as a one-character entry,
+		 * and then collided with darklua's minified locals, so the sentinel reported `h` as a leaked
+		 * key in the bundled client when there was no leak. 143 names were phantom this way — every
+		 * one a `const [a, b] = pcall(...)` binding — and none was read as a key anywhere in the
+		 * emitted tree. The pattern's kind decides, so `{ assembly: local }` is unaffected.
+		 */
+		assert!(
+			!analysis.is_mangled("h"),
+			"an array element binds a local, so it must not be a candidate"
+		);
+	});
+}
+
+/// An object pattern reads a member; the binding is a separate local.
+const OBJECT_DESTRUCTURE_SOURCE: &str = r#"
+interface Part {
+	readonly assembly: string;
+}
+
+export function readAssembly(part: Part): string {
+	const { assembly: local } = part;
+	return local;
+}
+"#;
+
+#[test]
+fn an_object_destructuring_element_is_still_a_property_candidate() {
+	with_declarations("", OBJECT_DESTRUCTURE_SOURCE, |program| {
+		let analysis = crate::analyze(program, &BTreeSet::new());
+
+		/* The other half of the fix: an object pattern does read a member. */
+		assert!(
+			analysis.is_mangled("assembly"),
+			"an object pattern reads a member, so it must remain a candidate"
+		);
+		assert!(
+			!analysis.is_mangled("local"),
+			"the renamed binding is a local, not the member"
+		);
+	});
+}
