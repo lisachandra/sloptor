@@ -1142,6 +1142,30 @@ fn exempt_string_literals(program: &'static Program, analysis: &mut MangleAnalys
 	}
 }
 
+/// Whether a macro's type argument holds its members back from renaming.
+///
+/// `true`: the macro step can rename what it bakes as **object properties** — `build_many_macro`
+/// asks the compiler's map, and `guard_object` asks the same one, so a `t.interface` guard and the
+/// property access beside it agree.
+///
+/// It is still not enough to lift the exemption, because the *serializer* schema is not an object
+/// table. `@rbxts/serio` encodes an object as
+///
+/// ```text
+/// ["object_raw", { [K in keyof T]-?: [K, SerializerMetadata<T[K]>] }[keyof T][]]
+/// ```
+///
+/// (`serio/out/metadata/index.d.ts:163`) — each member is a `[name, subschema]` **tuple**, so the
+/// member name arrives in a mapped-type key position and is emitted as a string-literal type by
+/// `user_macro_of_many`'s literal branch, not through the property loop. Renaming the property while
+/// that table keeps the original spelling makes `serialize(object[key])` (`serializer.luau:451`) read
+/// nil for a field the schema called required.
+///
+/// So this stays `true` until the macro step also renames a string-literal type standing in a
+/// member-key position — a distinct piece of work (#849), and one that must not rename the schema's
+/// own vocabulary (`"object_raw"`, `"list"`, `"optional"`) along the way.
+const MACRO_TYPE_ARGUMENTS_EXEMPT: bool = true;
+
 /// Exempts the members of every type the program hands to a **Flamework macro**.
 ///
 /// [`exempt_string_literals`] catches the script-supplied names: `isBoolAction("jump")`,
@@ -1189,6 +1213,10 @@ fn exempt_string_literals(program: &'static Program, analysis: &mut MangleAnalys
 /// would resolve; `get_type_at_location` answers for any type node, and the member list is then the
 /// same either way.
 fn exempt_foreign_type_arguments(program: &'static Program, analysis: &mut MangleAnalysis) {
+	if !MACRO_TYPE_ARGUMENTS_EXEMPT {
+		return;
+	}
+
 	for &source_file in program.source_files() {
 		let file_name = source_file.file_name();
 		if source_file.is_declaration_file() || is_foreign_path(&file_name) {

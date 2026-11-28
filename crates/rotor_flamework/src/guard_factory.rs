@@ -10,7 +10,7 @@ use crate::Error;
 use crate::guard::GuardGenerator;
 use crate::guard_diagnostics::{GuardGenerationError, GuardRelatedInformation};
 use crate::transform_diagnostics::{node_token_range, text_pos};
-use crate::transform_macro_types::alloc;
+use crate::transform_macro_types::{PropertyRenamer, alloc};
 
 /// `guardProperty`
 pub(crate) struct GuardProperty {
@@ -65,13 +65,27 @@ pub(crate) fn guard_literal(factory: &NodeFactory, value: Option<LiteralValue>) 
 }
 
 /// `guardObject`: `{ "name": guard, ... }`.
-pub(crate) fn guard_object(factory: &NodeFactory, properties: Vec<GuardProperty>) -> P<Node> {
+///
+/// The key is a *member name the macro reflected over*, and `t.interface` receives a value and
+/// reads `value[key]` for every entry in this table (`@rbxts/t` `ts.lua:1124`). So the key has to
+/// be the spelling the access site uses, which is the rename the compiler already decided on (#849).
+/// `rename` is the same function `build_many_macro` asks, so a property and its guard cannot
+/// disagree about whether the name moved.
+pub(crate) fn guard_object(
+	factory: &NodeFactory,
+	properties: Vec<GuardProperty>,
+	rename: Option<&PropertyRenamer>,
+) -> P<Node> {
 	let nodes = properties
 		.into_iter()
 		.map(|property| {
+			let key = match rename {
+				Some(rename) => rename(&property.name),
+				None => property.name.clone(),
+			};
 			factory.new_property_assignment(
 				None,
-				factory.new_string_literal(alloc(&property.name), TokenFlags::None),
+				factory.new_string_literal(alloc(&key), TokenFlags::None),
 				None,
 				None,
 				property.guard,
@@ -155,7 +169,13 @@ impl GuardGenerator<'_, '_> {
 		if additional.is_empty() {
 			return Ok(base);
 		}
-		let children = guard_call(&factory, "children", vec![guard_object(&factory, additional)]);
+		/*
+		 * `children` reads `object[childName]`, so these keys are indexed by spelling exactly like
+		 * `t.interface`'s. Same renamer, same reason (#849).
+		 */
+		let rename = self.state.macro_runtime().property_renamer;
+		let additional_guard = guard_object(&factory, additional, rename.as_ref());
+		let children = guard_call(&factory, "children", vec![additional_guard]);
 		Ok(guard_call(&factory, "intersection", vec![base, children]))
 	}
 

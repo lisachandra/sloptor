@@ -54,6 +54,13 @@ fn update_flamework_attribute_guards(
 		custom.map(|(_, property)| property),
 	);
 	let mut guards = Vec::new();
+	/*
+	 * An attribute's name is a Roblox attribute key, not a table field: `SetAttribute`/`GetAttribute`
+	 * take a string the engine stores by spelling, and the mangler never rewrites those. Renaming
+	 * here would make the guard look for an attribute the game never writes, so this stays on the
+	 * original spelling deliberately (#849). It is a distinct rule from the property-key renamer
+	 * that `guard_object` applies, which is why it is not wired to it.
+	 */
 	for &property in state.ck().get_properties_of_type(attribute_type) {
 		if omitted.contains(property.name()) {
 			continue;

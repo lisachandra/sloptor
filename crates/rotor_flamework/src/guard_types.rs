@@ -190,10 +190,16 @@ impl GuardGenerator<'_, '_> {
 		let mut guards = Vec::with_capacity(2);
 		if !properties.is_empty() {
 			let property_guards = self.build_properties(type_value, true)?;
+			/*
+			 * The renamer is read here, not passed in: this is the one place a reflected member
+			 * name becomes a string key the runtime will index by, and the access site is renamed
+			 * by the compiler's map. Asking the same function keeps them equal (#849).
+			 */
+			let rename = self.state.macro_runtime().property_renamer;
 			guards.push(guard_call(
 				&factory,
 				"interface",
-				vec![guard_object(&factory, property_guards)],
+				vec![guard_object(&factory, property_guards, rename.as_ref())],
 			));
 		}
 		if index_infos.len() > 1 {

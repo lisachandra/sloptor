@@ -331,7 +331,14 @@ fn react_syntax_origin_initial_prefix_suffix_and_next_build() {
 		// send disk text to revert that session overlay before admission.
 		for build in 0..2 {
 			if let Err(failure) =
-				prepare_compile_pipeline(&project_dir, program, &files, &std::collections::BTreeMap::new(), &opts)
+				prepare_compile_pipeline(
+					&project_dir,
+					program,
+					&files,
+					&std::collections::BTreeMap::new(),
+					&opts,
+					None,
+				)
 			{
 				panic!("pipeline build {build}: {} ({:?})", failure.error, failure.messages());
 			}

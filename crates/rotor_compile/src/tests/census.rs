@@ -203,7 +203,7 @@ fn transform_file_detailed(dir: &str, rel_path: &str) -> Result<(), Error> {
 	let source_file = program
 		.get_source_file(&file_path)
 		.unwrap_or_else(|| panic!("source file not in program: {file_path}"));
-	let pipeline = prepare_compile_pipeline(&abs_dir, program, &[source_file], &opts.overlays, &opts)
+	let pipeline = prepare_compile_pipeline(&abs_dir, program, &[source_file], &opts.overlays, &opts, None)
 		.unwrap_or_else(|failure| panic!("prepareProjectProgramForCompile: {}", failure.error));
 	let program = pipeline.prepared.program;
 	let source_file = pipeline.prepared.source_files[0];
@@ -674,7 +674,7 @@ fn census_compile_outputs(dir: &str) -> Outputs {
 		let (abs_dir, program) = new_project_program_with_options(dir, "", &opts)
 			.unwrap_or_else(|failure| panic!("newProjectProgramWithOptions: {}", failure.error));
 		let source_files = project_source_files(program);
-		let pipeline = prepare_compile_pipeline(&abs_dir, program, &source_files, &opts.overlays, &opts)
+		let pipeline = prepare_compile_pipeline(&abs_dir, program, &source_files, &opts.overlays, &opts, None)
 			.unwrap_or_else(|failure| panic!("prepareProjectProgramForCompile: {}", failure.error));
 		let program = pipeline.prepared.program;
 		let mut pctx = new_project_context(&abs_dir, program, &opts)

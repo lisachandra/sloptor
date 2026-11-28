@@ -406,6 +406,7 @@ fn run_compile_pipeline_skips_the_worker_when_nothing_is_selected() {
 			&std::collections::BTreeMap::new(),
 			Some(&pipeline),
 			&ProjectOptions::default(),
+			None,
 		)
 		.unwrap_or_else(|failure| {
 			panic!(

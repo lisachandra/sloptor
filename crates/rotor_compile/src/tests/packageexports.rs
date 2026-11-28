@@ -109,7 +109,7 @@ fn package_exports_mapping_maps_subpaths_and_custom_condition_targets() {
 		}"#,
 	);
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["source"]));
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["source"]), &[]);
 
 	assert_package_mapping(
 		&mapping,
@@ -159,7 +159,7 @@ fn package_exports_mapping_remaps_runtime_through_a_package_rojo_path() {
 		r#"{"name":"pkg","tree":{"$path":"out"}}"#,
 	);
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &[]);
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &[], &[]);
 
 	assert_package_mapping(
 		&mapping,
@@ -206,7 +206,7 @@ fn package_exports_mapping_adds_a_real_path_key_for_a_symlinked_package() {
 		return;
 	};
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &[]);
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &[], &[]);
 
 	assert_package_mapping(
 		&mapping,
@@ -234,7 +234,7 @@ fn package_exports_mapping_adds_a_real_path_pattern_for_a_symlinked_package() {
 		return;
 	};
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["testing"]));
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["testing"]), &[]);
 
 	let want = join(&[&virtual_pkg_dir, "out-test", "test", "helpers", "styles.luau"]);
 	assert_package_mapping(
@@ -269,7 +269,7 @@ fn package_exports_condition_branches_reads_a_custom_condition_branch_for_types_
 		}"#,
 	);
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["testing"]));
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["testing"]), &[]);
 
 	assert_package_mapping(
 		&mapping,
@@ -295,7 +295,7 @@ fn package_exports_condition_branches_skips_a_custom_condition_branch_when_the_c
 		}"#,
 	);
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &[]);
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &[], &[]);
 
 	assert_no_package_mapping(&mapping, &join(&[&pkg_dir, "out-tsc", "x.d.ts"]));
 }
@@ -318,7 +318,7 @@ fn package_exports_condition_branches_does_not_take_runtime_from_outside_a_match
 		}"#,
 	);
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["testing"]));
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["testing"]), &[]);
 
 	assert_no_package_mapping(&mapping, &join(&[&pkg_dir, "spec", "x.d.ts"]));
 	assert_no_package_mapping(&mapping, &join(&[&pkg_dir, "out", "x.d.ts"]));
@@ -344,7 +344,7 @@ fn package_exports_condition_branches_substitutes_a_wildcard_inside_a_custom_con
 		}"#,
 	);
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["testing"]));
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &conditions(&["testing"]), &[]);
 
 	assert_package_mapping(
 		&mapping,
@@ -369,7 +369,7 @@ fn package_exports_condition_branches_prefers_the_longest_wildcard_prefix() {
 		}"#,
 	);
 
-	let mapping = create_node_modules_path_mapping(&[scope_path], true, &[]);
+	let mapping = create_node_modules_path_mapping(&[scope_path], true, &[], &[]);
 
 	assert_package_mapping(
 		&mapping,

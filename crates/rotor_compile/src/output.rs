@@ -435,8 +435,14 @@ fn build_after_copy(
 		pipeline_opts.declaration_prefetch =
 			DeclarationPrefetch::new(original_program, Some(&selected_paths), opts.timings.clone());
 	}
-	// The declaration stage emits from the original program and applies no property map; only the
-	// project build, which has the analysis, needs it.
+	/*
+	 * The map goes to the transformer stage as well, because this *is* the path a CLI build takes
+	 * and the Flamework macro step runs inside it. Passing `None` here left every schema key spelled
+	 * the original way while the accesses reading it were rewritten — the exact desync #849 is
+	 * about, and one that nothing throws on: `@rbxts/serio` reads `object[key]` with `key` taken
+	 * from the schema (`serializer.luau:451`), so a renamed field under an unrenamed schema reads
+	 * nil.
+	 */
 	let pipeline = run_compile_pipeline_with_options(
 		dir,
 		program,
@@ -444,7 +450,7 @@ fn build_after_copy(
 		&opts.overlays,
 		native_pipeline,
 		&pipeline_opts,
-		None,
+		mangling.as_ref().map(crate::project::PropertyMangling::mangles),
 	)?;
 	let flamework_project = pipeline.flamework_project;
 	let prepared = pipeline.prepared;

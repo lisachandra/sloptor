@@ -72,7 +72,7 @@ fn native_flamework_sparse_update_reprints_every_source_by_default_when_no_struc
 
 		// When: the native stage runs with the default upstream-parity behavior.
 		let prepared =
-			apply_native_flamework_transform(program, &source_files, &traces, &pipeline).unwrap_or_else(|failure| {
+			apply_native_flamework_transform(program, &source_files, &traces, &pipeline, None).unwrap_or_else(|failure| {
 				panic!(
 					"applyNativeFlameworkTransform: {} ({:?})",
 					failure.error,
@@ -128,7 +128,7 @@ fn native_flamework_sparse_update_reuses_incoming_program_and_files_when_skip_un
 
 		// When: the native stage runs with skipUnchangedFiles enabled.
 		let prepared =
-			apply_native_flamework_transform(program, &source_files, &traces, &pipeline).unwrap_or_else(|failure| {
+			apply_native_flamework_transform(program, &source_files, &traces, &pipeline, None).unwrap_or_else(|failure| {
 				panic!(
 					"applyNativeFlameworkTransform: {} ({:?})",
 					failure.error,

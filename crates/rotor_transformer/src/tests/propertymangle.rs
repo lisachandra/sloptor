@@ -407,7 +407,7 @@ export function readPlain(payload: PlainPayload): number {
 "#;
 
 #[test]
-fn a_type_argument_to_a_foreign_callable_exempts_its_members() {
+fn a_type_argument_to_a_foreign_macro_exempts_its_members() {
 	with_package(
 		NESTED_INSTANCE_TREE,
 		Some(MACRO_PACKAGE_DECLARATIONS),
