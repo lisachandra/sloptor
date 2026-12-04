@@ -477,7 +477,7 @@ fn build_after_copy(
 				Error::message(format!("compile: refresh native Flamework incremental inputs: {error}"))
 			})?;
 			current_manifest.salt =
-				incremental_salt_with_flamework(dir, program, opts, manifest_path, final_inputs.as_ref())?;
+				incremental_salt_with_flamework(dir, original_program, opts, manifest_path, final_inputs.as_ref())?;
 		}
 	}
 	if let Some(timings) = timings {

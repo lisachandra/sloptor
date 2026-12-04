@@ -1,5 +1,29 @@
 All notable changes to sloptor are documented here.
 
+## v3.0.0-beta.4-fork.2 - Unreleased
+
+### Added
+
+- Property-mangling analysis includes owned runtime export bindings and aliases. Mutable exports,
+  namespace accesses, named/star re-exports and import consumers share runtime keys; default export
+  syntax and independently compiled package exports remain unchanged.
+- Cooperating native Flamework macros reuse the property renamer for reflected guard, object-tuple
+  and union-discriminator member keys. The `property-key` intrinsic accepts exactly one literal key;
+  schema vocabulary and ordinary string values are not renamed. Without a renamer it stays readable.
+- Mangling reports include compiler/config/source/registry provenance for fresh artifact checks.
+
+### Fixed
+
+- Incremental build invalidation tracks registry contents, mangling modes/seeds and eligibility
+  changes. A report destination change alone does not invalidate emitted code.
+
+### Compatibility
+
+- Consumers adopting schema metadata with `property-key` must upgrade compiler and metadata together.
+  Older fork.1 compilers reject that intrinsic, including in otherwise readable development builds.
+- These are local candidate changes, not a published release. Runtime payload parity and consumer
+  release validation remain separate from compiler fixture coverage.
+
 ## [v3.0.0-beta.4] - 2026-11-07
 
 This release changes the Luau emitted for `new Array(n)` when `optimizedArrayAppends` is on, and fixes slow builds with `luauTypes`. Projects that leave `optimizedArrayAppends` unset see no change.

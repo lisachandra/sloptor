@@ -974,10 +974,9 @@ pub(crate) fn apply_property_mangling(
 	let analysis = rotor_transformer::analyze(program, &allowlist);
 
 	if let Some(path) = report_path {
-		let report = crate::mangle_registry::render_report(&analysis);
-		std::fs::write(path, report).map_err(|error| {
-			Failure::bare(Error::message(format!("mangle report: cannot write {path}: {error}")))
-		})?;
+		let report = crate::mangle_registry::render_project_report(&analysis, program, registry_path)?;
+		std::fs::write(path, report)
+			.map_err(|error| Failure::bare(Error::message(format!("mangle report: cannot write {path}: {error}"))))?;
 	}
 
 	/*

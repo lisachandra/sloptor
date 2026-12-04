@@ -1057,7 +1057,12 @@ impl<'a> State<'a> {
 			.get(&id_symbol)
 			.cloned()?;
 		let module_id = self.get_module_id_from_symbol(module_symbol);
-		Some(self.ast.property_access(module_id, alias))
+		let key = if alias == "default" {
+			alias
+		} else {
+			self.mangle_name(&alias)
+		};
+		Some(self.ast.property_access(module_id, key))
 	}
 }
 

@@ -484,8 +484,13 @@ fn transform_export_from(state: &mut State<'_>, node: P<Node>) -> Statements {
 					} else {
 						state.mangle_name(name.text())
 					};
+					let read_name = if source_is_foreign || property_name.text() == "default" {
+						property_name.text().to_owned()
+					} else {
+						state.mangle_name(property_name.text())
+					};
 					let left = state.ast.property_access(module_id, &export_name);
-					let right = state.ast.property_access(import_exp, property_name.text());
+					let right = state.ast.property_access(import_exp, &read_name);
 					let assignment = state.ast.assignment(left, AssignmentOperator::Assign, right);
 					state.ast.list_push(statements, assignment);
 				}
@@ -493,6 +498,7 @@ fn transform_export_from(state: &mut State<'_>, node: P<Node>) -> Statements {
 		} else {
 			// export * as foo from "./module";
 			let name = export_clause.name().map_or("", |name| name.text());
+			let name = state.mangle_name(name);
 			let left = state.ast.property_access(module_id, name);
 			let assignment = state.ast.assignment(left, AssignmentOperator::Assign, import_exp);
 			state.ast.list_push(statements, assignment);

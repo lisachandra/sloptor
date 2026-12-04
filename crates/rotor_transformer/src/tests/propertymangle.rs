@@ -559,18 +559,23 @@ export function readHead(payload: PartyReturn): number | undefined {
 
 #[test]
 fn a_union_arm_exempts_the_payload_members_it_carries() {
-	with_package(COLLECTION_DECLARATIONS, Some(MACRO_PACKAGE_DECLARATIONS), UNION_ARM_SOURCE, |program| {
-		let analysis = crate::analyze(program, &BTreeSet::new());
-		let exemptions = analysis.exemptions();
+	with_package(
+		COLLECTION_DECLARATIONS,
+		Some(MACRO_PACKAGE_DECLARATIONS),
+		UNION_ARM_SOURCE,
+		|program| {
+			let analysis = crate::analyze(program, &BTreeSet::new());
+			let exemptions = analysis.exemptions();
 
-		for name in ["memberUserIds", "queuedEntryId", "leaderUserId"] {
-			assert!(
-				exemptions.contains_key(name),
-				"{name} is carried by a union arm of a macro type argument"
-			);
-			assert!(!analysis.is_mangled(name), "{name} must not be a candidate");
-		}
-	});
+			for name in ["memberUserIds", "queuedEntryId", "leaderUserId"] {
+				assert!(
+					exemptions.contains_key(name),
+					"{name} is carried by a union arm of a macro type argument"
+				);
+				assert!(!analysis.is_mangled(name), "{name} must not be a candidate");
+			}
+		},
+	);
 }
 
 /// A local generic: the type argument stays a candidate, because no macro can exist here.
@@ -721,10 +726,7 @@ fn an_allowlisted_name_the_analysis_proves_needs_no_conflict() {
 			analysis.allowlist_conflicts()
 		);
 		assert_eq!(
-			analysis
-				.exemptions()
-				.get("label")
-				.map(|reason| reason.as_str()),
+			analysis.exemptions().get("label").map(|reason| reason.as_str()),
 			Some("allowlisted"),
 			"the report still shows the authored reason, which is the more specific statement"
 		);
@@ -786,10 +788,7 @@ fn an_at_public_marker_exempts_the_declaration() {
 		let analysis = crate::analyze(program, &BTreeSet::new());
 
 		assert_eq!(
-			analysis
-				.exemptions()
-				.get("dashboardKey")
-				.map(|reason| reason.as_str()),
+			analysis.exemptions().get("dashboardKey").map(|reason| reason.as_str()),
 			Some("public marker"),
 			"a member marked @public keeps its spelling"
 		);
@@ -803,10 +802,7 @@ fn an_at_public_marker_on_the_interface_exempts_its_members() {
 		let analysis = crate::analyze(program, &BTreeSet::new());
 
 		assert_eq!(
-			analysis
-				.exemptions()
-				.get("reportedField")
-				.map(|reason| reason.as_str()),
+			analysis.exemptions().get("reportedField").map(|reason| reason.as_str()),
 			Some("public marker"),
 			"a member of a @public interface keeps its spelling without repeating the marker"
 		);
@@ -841,10 +837,7 @@ fn an_at_persisted_marker_exempts_the_declaration() {
 		let analysis = crate::analyze(program, &BTreeSet::new());
 
 		assert_eq!(
-			analysis
-				.exemptions()
-				.get("clubTagCache")
-				.map(|reason| reason.as_str()),
+			analysis.exemptions().get("clubTagCache").map(|reason| reason.as_str()),
 			Some("persisted"),
 			"a member marked @persisted keeps its spelling: a saved document already has that key"
 		);
@@ -878,10 +871,7 @@ fn persisted_is_reported_apart_from_public() {
 		 * and writer together, `persisted` only by a migration. A report that blurred them would
 		 * hide which names carry the migration.
 		 */
-		let persisted = analysis
-			.exemptions()
-			.get("clubTagCache")
-			.map(|reason| reason.as_str());
+		let persisted = analysis.exemptions().get("clubTagCache").map(|reason| reason.as_str());
 		assert_eq!(persisted, Some("persisted"));
 		assert_ne!(persisted, Some("public marker"));
 	});
@@ -901,7 +891,8 @@ fn an_unmarked_member_of_an_unmarked_document_still_mangles() {
 }
 
 #[test]
-fn an_unmarked_sibling_still_mangles() {	/*
+fn an_unmarked_sibling_still_mangles() {
+	/*
 	 * The marker has to be narrow, or the rule becomes "every interface with one public field is
 	 * readable" — which would be the opt-in scheme §1 rejected.
 	 */
@@ -1044,7 +1035,63 @@ fn an_array_destructuring_element_is_not_a_property_candidate() {
 	});
 }
 
-/// An object pattern reads a member; the binding is a separate local.
+/// Only explicitly cooperating macros release their reflected payload keys.
+#[test]
+fn cooperating_macros_allow_payload_keys_but_legacy_macros_remain_exempt() {
+	with_package(
+		"",
+		Some(
+			r#"
+/** @metadata macro mangle-keys */
+export declare function supported<T>(): void;
+/** @metadata macro */
+export declare function legacy<T>(): void;
+"#,
+		),
+		r#"
+import { supported, legacy } from "pkg";
+interface Supported { wirePayload: number; }
+interface Legacy { unhandledPayload: number; }
+supported<Supported>();
+legacy<Legacy>();
+"#,
+		|program| {
+			let analysis = crate::analyze(program, &BTreeSet::new());
+			assert!(analysis.is_mangled("wirePayload"));
+			assert!(!analysis.is_mangled("unhandledPayload"));
+		},
+	);
+}
+
+#[test]
+fn owned_runtime_exports_are_candidates_without_namespace_accesses() {
+	with_declarations(
+		"",
+		r#"
+export function deriveSessionKey(): number { return 1; }
+export const policyLimit = 2;
+export let mutableBudget = 3;
+const internalValue = 4;
+export { internalValue as publishedValue };
+export interface TypeOnlyShape {}
+export type TypeOnlyAlias = number;
+export default function main(): number { return policyLimit; }
+"#,
+		|program| {
+			let analysis = crate::analyze(program, &BTreeSet::new());
+			for name in ["deriveSessionKey", "policyLimit", "mutableBudget", "publishedValue"] {
+				assert!(
+					analysis.is_mangled(name),
+					"owned runtime export {name} must enter analysis"
+				);
+			}
+			for name in ["internalValue", "TypeOnlyShape", "TypeOnlyAlias", "default", "main"] {
+				assert!(!analysis.is_mangled(name), "{name} is not an emitted named export key");
+			}
+		},
+	);
+}
+
 const OBJECT_DESTRUCTURE_SOURCE: &str = r#"
 interface Part {
 	readonly assembly: string;

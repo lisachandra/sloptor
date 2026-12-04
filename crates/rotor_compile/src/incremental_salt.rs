@@ -82,6 +82,24 @@ pub(crate) fn incremental_salt_with_flamework(
 	let macro_inputs = macro_input_values(dir, program);
 
 	let mut payload = gojson::Object::new();
+	if !opts.mangle_registry_path.is_empty() {
+		let registry_path = if gopath::is_abs(&opts.mangle_registry_path) {
+			opts.mangle_registry_path.clone()
+		} else {
+			gopath::join(&[dir, &opts.mangle_registry_path])
+		};
+		let registry = std::fs::read(&registry_path)
+			.map_err(|error| Error::message(format!("mangle registry: cannot read {registry_path}: {error}")))?;
+		payload = payload.string("mangleRegistry", &hex_sha256(&registry));
+		// Eligibility is whole-program: an unrelated file can add a dynamic access or a literal
+		// that exempts a previously renamed key. Re-emit every consumer when that input changes.
+		let inputs: std::collections::BTreeMap<String, String> = program
+			.source_files()
+			.iter()
+			.map(|file| (encode_path(file.file_name()), hex_sha256(file.text().as_bytes())))
+			.collect();
+		payload = payload.raw("mangleInputs", &gojson::string_map(&inputs));
+	}
 	if !macro_inputs.is_empty() {
 		payload = payload.raw("macroInputs", &gojson::string_map(&macro_inputs));
 	}

@@ -117,15 +117,13 @@ pub(crate) fn build_many_macro(
 			Some(rename) => rename(&property.name),
 			None => property.name.clone(),
 		};
-		properties.push(
-			state.factory.new_property_assignment(
-				None,
-				state.factory.new_string_literal(alloc(&key), TokenFlags::None),
-				None,
-				None,
-				expression,
-			),
-		);
+		properties.push(state.factory.new_property_assignment(
+			None,
+			state.factory.new_string_literal(alloc(&key), TokenFlags::None),
+			None,
+			None,
+			expression,
+		));
 		prerequisites.extend(statements);
 	}
 	let object = state
@@ -143,6 +141,26 @@ pub(crate) fn build_intrinsic_macro(
 ) -> Result<(P<Node>, Vec<P<Node>>), Error> {
 	let inputs = &user_macro.inputs;
 	match user_macro.intrinsic.as_str() {
+		"property-key" => {
+			let [input] = inputs.as_slice() else {
+				return Err(invalid_macro(trace, "Invalid property-key intrinsic usage"));
+			};
+			if !input.is_string_literal() {
+				return Err(invalid_macro(
+					trace,
+					"A property-key intrinsic requires one string literal",
+				));
+			}
+			let original = string_literal_value(*input);
+			let key = runtime
+				.property_renamer
+				.as_ref()
+				.map_or_else(|| original.clone(), |rename| rename(&original));
+			Ok((
+				state.factory.new_string_literal(alloc(&key), TokenFlags::None),
+				Vec::new(),
+			))
+		}
 		"pathglob" => {
 			let [input] = inputs.as_slice() else {
 				return Err(invalid_macro(trace, "Invalid pathglob intrinsic usage"));

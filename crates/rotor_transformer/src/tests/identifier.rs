@@ -25,6 +25,40 @@ fn transform_identifier_undefined_to_nil() {
 	});
 }
 
+#[test]
+fn transform_identifier_export_let_uses_mangled_key() {
+	let temporary_root = repo_root().join(".tmp");
+	std::fs::create_dir_all(&temporary_root).expect("temporary root");
+	let directory = tempfile::tempdir_in(temporary_root).expect("fixture directory");
+	std::fs::write(
+		directory.path().join("tsconfig.json"),
+		r#"{"compilerOptions":{"noLib":true,"strict":true},"files":["main.ts"]}"#,
+	)
+	.expect("tsconfig");
+	std::fs::write(
+		directory.path().join("main.ts"),
+		"export let mutable = 1; mutable = 2; const read = mutable;",
+	)
+	.expect("source");
+	let root = rotor_support::fsutil::real_path(directory.path()).expect("fixture path");
+	with_state(&root, "main.ts", |s| {
+		static MAP: std::sync::LazyLock<std::collections::BTreeMap<String, String>> = std::sync::LazyLock::new(|| {
+			std::collections::BTreeMap::from([("mutable".to_owned(), "opaqueMutable".to_owned())])
+		});
+		s.property_mangles = Some(&MAP);
+		let file_node = s.source_file.as_node();
+		let file_symbol = s.ck().get_symbol_at_location(file_node).expect("module symbol");
+		let exports = s.ast.global_id("exports");
+		s.set_module_id_by_symbol(file_symbol, exports);
+		let identifiers = collect_identifiers(s.source_file.as_node(), "mutable");
+		for &identifier in &identifiers {
+			let got = transform_identifier(s, identifier);
+			let access = s.ast.get::<PropertyAccessExpression>(got).expect("export table access");
+			assert_eq!(access.name, "opaqueMutable");
+		}
+	});
+}
+
 /// Fixture 08's reads of `export let mutable` route through the exports table.
 #[test]
 fn transform_identifier_export_let_routing() {

@@ -85,10 +85,7 @@ impl ExemptionReason {
 	/// of evidence that may resolve.
 	#[must_use]
 	pub const fn resolves_dynamic_access(self) -> bool {
-		matches!(
-			self,
-			Self::DynamicAccess | Self::StringIndexed | Self::Unresolved
-		)
+		matches!(self, Self::DynamicAccess | Self::StringIndexed | Self::Unresolved)
 	}
 }
 
@@ -217,6 +214,30 @@ impl MangleAnalysis {
 			let mut checker_handle = handle;
 			let mut checker = TypeChecker::new(&mut checker_handle);
 			walk(&mut analysis, &mut checker, source_file.as_node(), &file_name);
+			if let Some(module) = checker.get_symbol_at_location(source_file.as_node()) {
+				for export in checker.get_exports_of_module(module) {
+					if export.name() == "default" {
+						continue;
+					}
+					let target = if export.flags().intersects(SymbolFlags::Alias) {
+						checker.get_aliased_symbol(export)
+					} else {
+						export
+					};
+					if !crate::exports::is_symbol_of_value(target) {
+						continue;
+					}
+					let foreign = target.declarations().iter().any(|&declaration| {
+						tsast::get_source_file_of_node(declaration)
+							.is_none_or(|file| file.is_declaration_file() || is_foreign_path(file.file_name()))
+					});
+					if foreign || target.declarations().is_empty() {
+						analysis.record_exemption(export.name(), ExemptionReason::ForeignDeclaration, Some(&file_name));
+					} else {
+						analysis.record_site(export.name(), file_name.clone());
+					}
+				}
+			}
 		}
 
 		/*
@@ -261,14 +282,9 @@ impl MangleAnalysis {
 		exempt_dotted_path_segments(program, &mut analysis);
 
 		/*
-		 * Exported names keep their spelling.
-		 *
-		 * A module's export table is written from the *symbol*, not from a property access:
-		 * `exports.readState = readState` and `{ readState = readState }`. Consumers reach it
-		 * through `mod.readState`, which the transform *does* rewrite, so renaming splits the two
-		 * sides: the table declares one key and every caller asks for another. Exempting the export
-		 * keeps the seam intact, and an export is public surface by definition — the names worth
-		 * hiding are internals, which no other file can name anyway.
+		 * Owned runtime exports were recorded from the module symbol above: a named import need not
+		 * contain a property-access AST node. Foreign exports stay unchanged because their producer
+		 * is compiled separately; sharing a compiler does not establish a shared registry.
 		 */
 		exempt_exported_names(program, &mut analysis);
 
@@ -449,7 +465,8 @@ impl MangleAnalysis {
 		checker: &mut TypeChecker<'_>,
 		reason: ExemptionReason,
 		site: String,
-	) {		let mut members = self.named_members_of(expression, checker);
+	) {
+		let mut members = self.named_members_of(expression, checker);
 		if members.is_empty() {
 			/*
 			 * Look through parentheses and assertions to the value itself. `(table as Record<..>)[k]`
@@ -750,12 +767,7 @@ fn record(analysis: &mut MangleAnalysis, checker: &mut TypeChecker<'_>, node: P<
 				Some(LiteralValue::Number(_) | LiteralValue::String(_) | LiteralValue::Boolean(_))
 			);
 			if !constant {
-				analysis.exempt_containing_members(
-					node,
-					checker,
-					ExemptionReason::DynamicAccess,
-					site(),
-				);
+				analysis.exempt_containing_members(node, checker, ExemptionReason::DynamicAccess, site());
 			}
 
 			return;
@@ -1156,30 +1168,6 @@ fn exempt_string_literals(program: &'static Program, analysis: &mut MangleAnalys
 	}
 }
 
-/// Whether a macro's type argument holds its members back from renaming.
-///
-/// `true`: the macro step can rename what it bakes as **object properties** — `build_many_macro`
-/// asks the compiler's map, and `guard_object` asks the same one, so a `t.interface` guard and the
-/// property access beside it agree.
-///
-/// It is still not enough to lift the exemption, because the *serializer* schema is not an object
-/// table. `@rbxts/serio` encodes an object as
-///
-/// ```text
-/// ["object_raw", { [K in keyof T]-?: [K, SerializerMetadata<T[K]>] }[keyof T][]]
-/// ```
-///
-/// (`serio/out/metadata/index.d.ts:163`) — each member is a `[name, subschema]` **tuple**, so the
-/// member name arrives in a mapped-type key position and is emitted as a string-literal type by
-/// `user_macro_of_many`'s literal branch, not through the property loop. Renaming the property while
-/// that table keeps the original spelling makes `serialize(object[key])` (`serializer.luau:451`) read
-/// nil for a field the schema called required.
-///
-/// So this stays `true` until the macro step also renames a string-literal type standing in a
-/// member-key position — a distinct piece of work (#849), and one that must not rename the schema's
-/// own vocabulary (`"object_raw"`, `"list"`, `"optional"`) along the way.
-const MACRO_TYPE_ARGUMENTS_EXEMPT: bool = true;
-
 /// Exempts the members of every type the program hands to a **Flamework macro**.
 ///
 /// [`exempt_string_literals`] catches the script-supplied names: `isBoolAction("jump")`,
@@ -1227,10 +1215,6 @@ const MACRO_TYPE_ARGUMENTS_EXEMPT: bool = true;
 /// would resolve; `get_type_at_location` answers for any type node, and the member list is then the
 /// same either way.
 fn exempt_foreign_type_arguments(program: &'static Program, analysis: &mut MangleAnalysis) {
-	if !MACRO_TYPE_ARGUMENTS_EXEMPT {
-		return;
-	}
-
 	for &source_file in program.source_files() {
 		let file_name = source_file.file_name();
 		if source_file.is_declaration_file() || is_foreign_path(&file_name) {
@@ -1260,6 +1244,9 @@ fn exempt_foreign_type_arguments(program: &'static Program, analysis: &mut Mangl
 			};
 
 			if !is_macro_callable(callee, &mut checker) {
+				continue;
+			}
+			if macro_supports_mangled_keys(callee, &mut checker) {
 				continue;
 			}
 
@@ -1327,6 +1314,23 @@ fn is_macro_callable(callee: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
 		.any(|&declaration| has_macro_metadata(declaration))
 }
 
+/// Only a macro explicitly declaring the reflected-key contract may release its payload names.
+/// Untagged legacy metadata remains exempt even when other macros support renamed keys.
+fn macro_supports_mangled_keys(callee: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
+	let Some(symbol) = checker.get_symbol_at_location(tsast::skip_downwards(callee)) else {
+		return false;
+	};
+	let symbol = if symbol.flags().intersects(SymbolFlags::Alias) {
+		checker.get_aliased_symbol(symbol)
+	} else {
+		symbol
+	};
+	symbol
+		.declarations()
+		.iter()
+		.any(|&declaration| jsdoc_flag(declaration, "metadata", "mangle-keys"))
+}
+
 /// Whether a declaration carries `@metadata macro`.
 ///
 /// [`rotor_flamework`]'s `read_macro_metadata` parses the tag's comments as whitespace-separated
@@ -1345,10 +1349,7 @@ fn has_macro_metadata(declaration: P<Node>) -> bool {
 /// comment body.
 fn has_bare_tag(declaration: P<Node>, tag_name: &str) -> bool {
 	for jsdoc in declaration.jsdoc(None) {
-		if jsdoc_tags(*jsdoc)
-			.iter()
-			.any(|tag| tag.tag_name().text() == tag_name)
-		{
+		if jsdoc_tags(*jsdoc).iter().any(|tag| tag.tag_name().text() == tag_name) {
 			return true;
 		}
 	}
@@ -1506,8 +1507,7 @@ fn exempt_members_deeply(
 	 * and panics on anything else — and a member's type is very often not one (`Array<T>` is a
 	 * reference, but the `T` reached above is an interface, and a primitive has no arguments at all).
 	 */
-	if target.flags().intersects(TypeFlags::ObjectFlagsType)
-		&& target.object_flags().intersects(ObjectFlags::Reference)
+	if target.flags().intersects(TypeFlags::ObjectFlagsType) && target.object_flags().intersects(ObjectFlags::Reference)
 	{
 		for &argument in checker.get_type_arguments(target) {
 			let argument = checker.get_apparent_type(argument);

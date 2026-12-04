@@ -10,6 +10,109 @@ use crate::incremental_salt::incremental_salt_with_flamework;
 use crate::package_layout::hex_sha256;
 use crate::project::new_project_program_with_options;
 
+#[test]
+fn incremental_salt_tracks_mangling_registry_contents_but_not_report_destination() {
+	large_stack(|| {
+		let temp = write_project("@scope/mangle-salt", "");
+		let (_, program) =
+			new_project_program_with_options(&temp.dir(), "", &ProjectOptions::default()).expect("project");
+		let salt = |options: &ProjectOptions| {
+			incremental_salt_with_flamework(&temp.dir(), program, options, "", None).expect("salt")
+		};
+		let baseline = salt(&ProjectOptions::default());
+		temp.write(
+			"mangle.registry.json",
+			r#"{"version":1,"seed":"one","properties":{"value":"first"},"exemptions":[]}"#,
+		);
+		let mut options = ProjectOptions {
+			mangle_registry_path: temp.join("mangle.registry.json").to_string_lossy().into_owned(),
+			..ProjectOptions::default()
+		};
+		let enabled = salt(&options);
+		assert_ne!(enabled, baseline, "enabling mangling must invalidate readable output");
+		temp.write(
+			"mangle.registry.json",
+			r#"{"version":1,"seed":"two","properties":{"value":"second"},"exemptions":[]}"#,
+		);
+		assert_ne!(salt(&options), enabled, "rotating tokens must invalidate old output");
+		let rotated = salt(&options);
+		options.mangle_report_path = temp.join("report.json").to_string_lossy().into_owned();
+		assert_eq!(salt(&options), rotated, "report destination does not affect code");
+	});
+}
+
+#[test]
+fn incremental_mangling_reemits_across_modes_seeds_and_eligibility_changes() {
+	let temp = write_project("@scope/mangle-incremental", "");
+	super::output::enable_incremental_builds(&temp);
+	temp.write("src/main.ts", "export const payload = { movableField: 1 };\n");
+	temp.write("src/other.ts", "export {};\n");
+	let readable = ProjectOptions::default();
+	let mangled = ProjectOptions {
+		mangle_registry_path: temp.join("mangle.registry.json").to_string_lossy().into_owned(),
+		mangle_report_path: temp.join("mangle.analysis.json").to_string_lossy().into_owned(),
+		..ProjectOptions::default()
+	};
+	let output = || std::fs::read_to_string(temp.join("out/main.luau")).expect("emitted module");
+	let registry = |token: &str| {
+		temp.write(
+			"mangle.registry.json",
+			format!(r#"{{"version":1,"seed":"{token}","properties":{{"movableField":"{token}"}},"exemptions":[]}}"#),
+		)
+	};
+
+	super::output::build(&temp.dir(), &readable);
+	assert!(output().contains("movableField = 1"));
+	registry("opaqueFirst");
+	super::output::build(&temp.dir(), &mangled);
+	assert!(
+		output().contains("opaqueFirst = 1"),
+		"enabling mangling left readable output"
+	);
+	let report: Value = serde_json::from_slice(&std::fs::read(temp.join("mangle.analysis.json")).expect("report"))
+		.expect("report JSON");
+	assert_eq!(report["provenance"]["compilerVersion"], rotor_support::version::VERSION);
+	assert_eq!(
+		report["provenance"]["registrySha256"],
+		hex_sha256(&std::fs::read(temp.join("mangle.registry.json")).expect("registry"))
+	);
+	let source_path = rotor_support::gopath::to_slash(&temp.join("src/main.ts").to_string_lossy()).into_owned();
+	assert_eq!(
+		report["provenance"]["sources"][&source_path],
+		hex_sha256(b"export const payload = { movableField: 1 };\n")
+	);
+	let warm = super::output::build(&temp.dir(), &mangled);
+	assert!(
+		warm.emitted_files.is_empty(),
+		"unchanged build emitted {:?}",
+		warm.emitted_files
+	);
+	registry("opaqueSecond");
+	super::output::build(&temp.dir(), &mangled);
+	assert!(
+		output().contains("opaqueSecond = 1"),
+		"registry rotation reused old output"
+	);
+	// A different module can exempt a name used by an otherwise unchanged producer.
+	temp.write("src/other.ts", "export const key = \"movableField\";\n");
+	super::output::build(&temp.dir(), &mangled);
+	assert!(
+		output().contains("movableField = 1"),
+		"whole-program eligibility reused a renamed producer"
+	);
+	temp.write("src/other.ts", "export {};\n");
+	super::output::build(&temp.dir(), &mangled);
+	assert!(
+		output().contains("opaqueSecond = 1"),
+		"removing an exemption reused readable output"
+	);
+	super::output::build(&temp.dir(), &readable);
+	assert!(
+		output().contains("movableField = 1"),
+		"disabling mangling reused renamed output"
+	);
+}
+
 /// `writeFakeTransformerPackage`: a transformer under the project's `node_modules`.
 fn write_fake_transformer_package(temp: &Temp, name: &str, manifest: &Value, entry_relative: &str, entry_text: &str) {
 	temp.write(&format!("node_modules/{name}/{entry_relative}"), entry_text);

@@ -30,9 +30,8 @@ impl MangleRegistry {
 	///
 	/// Returns a [`Failure`] when the file cannot be read or does not have the documented shape.
 	pub fn load(path: &str) -> Result<Self, Failure> {
-		let text = std::fs::read_to_string(path).map_err(|error| {
-			Failure::bare(Error::message(format!("mangle registry: cannot read {path}: {error}")))
-		})?;
+		let text = std::fs::read_to_string(path)
+			.map_err(|error| Failure::bare(Error::message(format!("mangle registry: cannot read {path}: {error}"))))?;
 
 		Self::parse(&text)
 			.map_err(|message| Failure::bare(Error::message(format!("mangle registry {path}: {message}"))))
@@ -44,8 +43,7 @@ impl MangleRegistry {
 	///
 	/// Returns the reason the text is not a well-formed registry.
 	pub fn parse(text: &str) -> Result<Self, String> {
-		let value: serde_json::Value =
-			serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
+		let value: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
 
 		let object = value
 			.as_object()
@@ -65,9 +63,7 @@ impl MangleRegistry {
 				let mangled = mangled
 					.as_str()
 					.ok_or_else(|| format!("`properties.{name}` must be a string"))?;
-				registry
-					.properties
-					.insert(name.clone(), mangled.to_owned());
+				registry.properties.insert(name.clone(), mangled.to_owned());
 			}
 		}
 
@@ -85,6 +81,49 @@ impl MangleRegistry {
 
 		Ok(registry)
 	}
+}
+
+/// Analysis plus the exact compiler inputs, for artifact freshness verification.
+///
+/// # Errors
+///
+/// Fails when an input cannot be read rather than writing unverifiable evidence.
+pub(crate) fn render_project_report(
+	analysis: &rotor_transformer::MangleAnalysis,
+	program: &'static rotor_tsrs::compiler::Program,
+	registry_path: Option<&String>,
+) -> Result<String, Failure> {
+	let hash_file = |path: &str| {
+		std::fs::read(path)
+			.map(|bytes| crate::package_layout::hex_sha256(&bytes))
+			.map_err(|error| Failure::bare(Error::message(format!("mangle report: cannot hash {path}: {error}"))))
+	};
+	let mut sources = BTreeMap::new();
+	let mut virtual_sources = BTreeMap::new();
+	for file in program.source_files() {
+		let path = rotor_support::gopath::to_slash(file.file_name()).into_owned();
+		let hash = crate::package_layout::hex_sha256(file.text().as_bytes());
+		let name = rotor_support::gopath::base(&path);
+		if matches!(
+			name.as_str(),
+			rotor_tsrs::project::ENV_DECL_FILE_NAME | rotor_tsrs::project::MACRO_DECL_FILE_NAME
+		) {
+			virtual_sources.insert(path, hash);
+		} else {
+			sources.insert(path, hash);
+		}
+	}
+	let config_path = rotor_support::gopath::to_slash(&program.options().config_file_path).into_owned();
+	let mut report: serde_json::Value = serde_json::from_str(&render_report(analysis)).expect("analysis JSON");
+	report["provenance"] = serde_json::json!({
+		"version": 1,
+		"compilerVersion": rotor_support::version::VERSION,
+		"config": { "path": config_path, "sha256": hash_file(&config_path)? },
+		"sources": sources,
+		"virtualSources": virtual_sources,
+		"registrySha256": registry_path.map(|path| hash_file(path)).transpose()?,
+	});
+	serde_json::to_string_pretty(&report).map_err(|error| Failure::bare(Error::message(error.to_string())))
 }
 
 /// The analysis result as JSON, for the project's registry generator.
@@ -112,12 +151,7 @@ pub fn render_report(analysis: &rotor_transformer::MangleAnalysis) -> String {
 	let exemptions: serde_json::Map<String, serde_json::Value> = analysis
 		.exemptions()
 		.iter()
-		.map(|(name, reason)| {
-			(
-				name.clone(),
-				serde_json::Value::String(reason.as_str().to_owned()),
-			)
-		})
+		.map(|(name, reason)| (name.clone(), serde_json::Value::String(reason.as_str().to_owned())))
 		.collect();
 
 	/*
