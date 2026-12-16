@@ -6,17 +6,22 @@
 //! on a 50 ms quiet timer, up to 500 ms, so an editor's "save all" lands in one rebuild. The
 //! baseline is taken before each build, so an edit made while a build runs triggers the next one.
 //!
-//! Each rebuild is a cold build in its own program scope, so nothing from rebuild N reaches
-//! rebuild N + 1.
+//! Each rebuild gets its own program scope. Transformer workers stay warm across source edits
+//! and restart when a configured entry changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use rotor_compile::ProjectOptions;
 use rotor_compile::progress::BuildProgress;
+use rotor_compile::sidecar::restart_project_sidecar;
+use rotor_compile::solution_watch::{
+	TransformerWatchFiles, canonical_watch_directory, compute_external_watch_dirs, is_watchable_read_extension,
+};
 use rotor_support::gopath;
+use rotor_tsrs::BuildReads;
 use sha2::Digest as _;
 
 use crate::build::{Outcome, run_build_here};
@@ -125,8 +130,12 @@ pub struct WatchOptions {
 /// `treeWatcher`: polling snapshots of a project tree.
 pub struct TreeWatcher {
 	root: String,
-	/// Watched outside the walk (the macro inputs).
+	/// Explicitly watched files, including macro and transformer inputs.
 	pub extra_files: Vec<String>,
+	/// Uncovered directories of files the last build read or probed, polled non-recursively.
+	extra_dirs: Vec<String>,
+	/// Cleaned native paths of read files with non-standard extensions, kept watchable inside `extra_dirs`.
+	extra_read_files: HashSet<String>,
 	skip_dirs: Vec<String>,
 	walk_cost: Duration,
 }
@@ -136,8 +145,10 @@ impl TreeWatcher {
 	#[must_use]
 	pub fn new(root: &str, skip_dirs: &[String]) -> Self {
 		let mut watcher = Self {
-			root: root.to_owned(),
+			root: gopath::clean(&gopath::from_slash(root)),
 			extra_files: Vec::new(),
+			extra_dirs: Vec::new(),
+			extra_read_files: HashSet::new(),
 			skip_dirs: Vec::new(),
 			walk_cost: Duration::ZERO,
 		};
@@ -150,7 +161,7 @@ impl TreeWatcher {
 		self.skip_dirs = dirs
 			.iter()
 			.filter(|dir| !dir.is_empty())
-			.map(|dir| gopath::clean(dir))
+			.map(|dir| gopath::clean(&gopath::from_slash(dir)))
 			.collect();
 	}
 
@@ -160,14 +171,171 @@ impl TreeWatcher {
 		&self.skip_dirs
 	}
 
+	/// The uncovered external or symlinked directories currently polled non-recursively.
+	#[cfg(test)]
+	#[must_use]
+	pub fn extra_dirs(&self) -> &[String] {
+		&self.extra_dirs
+	}
+
+	/// Whether `dir` is covered by [`Self::walk`] without traversing a symlink or pruned directory.
+	#[must_use]
+	pub fn covers_dir(&self, dir: &str) -> bool {
+		let clean_dir = gopath::clean(&gopath::from_slash(dir));
+		let case_sensitive = rotor_tsrs::vfs::osvfs::fs().use_case_sensitive_file_names();
+		let Some(rel) = rel_within(&self.root, &clean_dir, case_sensitive) else {
+			return false;
+		};
+		if rel == "." {
+			return !self.is_skip_dir(&self.root);
+		}
+		let mut current = self.root.clone();
+		for component in rel.split(std::path::MAIN_SEPARATOR) {
+			if component.is_empty() || component == "." {
+				continue;
+			}
+			current = gopath::join(&[&current, component]);
+			if should_prune_dir(component) || self.is_skip_dir(&current) || is_alias(&current) {
+				return false;
+			}
+		}
+		true
+	}
+
+	/// Whether `dir` is an output/cache/VCS directory that should never be added as an external watch.
+	#[must_use]
+	pub fn is_excluded_dir(&self, dir: &str) -> bool {
+		let clean_dir = gopath::clean(&gopath::from_slash(dir));
+		let case_sensitive = rotor_tsrs::vfs::osvfs::fs().use_case_sensitive_file_names();
+		if self
+			.skip_dirs
+			.iter()
+			.any(|skip| rel_within(skip, &clean_dir, case_sensitive).is_some())
+		{
+			return true;
+		}
+		for internal in [".rotor", ".git"] {
+			let excluded = gopath::join(&[&self.root, internal]);
+			if rel_within(&excluded, &clean_dir, case_sensitive).is_some() {
+				return true;
+			}
+		}
+		false
+	}
+
+	/// Updates the non-recursive external watch directories from `reads` and returns `(added, removed)`.
+	pub fn set_extra_dirs_from_reads(&mut self, reads: &BuildReads) -> (Vec<String>, Vec<String>) {
+		let next_dirs = compute_external_watch_dirs(&self.root, reads, &|dir| self.covers_dir(dir), &|dir| {
+			self.is_excluded_dir(dir)
+		});
+		self.extra_read_files = reads
+			.files
+			.iter()
+			.filter(|path| !is_watchable_read_extension(path))
+			.map(|path| gopath::clean(&gopath::from_slash(path)))
+			.collect();
+		let previous: HashSet<&String> = self.extra_dirs.iter().collect();
+		let next_set: HashSet<&String> = next_dirs.iter().collect();
+		let added: Vec<String> = next_dirs
+			.iter()
+			.filter(|dir| !previous.contains(*dir))
+			.cloned()
+			.collect();
+		let removed: Vec<String> = self
+			.extra_dirs
+			.iter()
+			.filter(|dir| !next_set.contains(*dir))
+			.cloned()
+			.collect();
+		self.extra_dirs = next_dirs;
+		(added, removed)
+	}
+
+	/// Snapshots only the specified external directories non-recursively.
+	#[must_use]
+	pub fn snapshot_extra_dirs(&self, dirs: &[String]) -> Stamps {
+		let mut stamps = Stamps::new();
+		let extra_file_keys = self.extra_file_keys();
+		for dir in dirs {
+			self.scan_dir_nonrecursive(dir, &mut stamps, &extra_file_keys);
+		}
+		stamps
+	}
+
 	/// `snapshot`
 	pub fn snapshot(&mut self) -> Stamps {
 		let started = std::time::Instant::now();
 		let mut stamps = Stamps::new();
 		self.walk(&self.root.clone(), &mut stamps);
+		if !self.extra_dirs.is_empty() {
+			let extra_file_keys = self.extra_file_keys();
+			for dir in &self.extra_dirs {
+				self.scan_dir_nonrecursive(dir, &mut stamps, &extra_file_keys);
+			}
+		}
 		stamps.extend(snapshot_files(&self.extra_files));
 		self.walk_cost = started.elapsed();
 		stamps
+	}
+
+	fn extra_file_keys(&self) -> HashSet<String> {
+		let case_sensitive = rotor_tsrs::vfs::osvfs::fs().use_case_sensitive_file_names();
+		self.extra_files
+			.iter()
+			.map(|path| canonical_watch_key(path, case_sensitive))
+			.collect()
+	}
+
+	fn scan_dir_nonrecursive(&self, dir: &str, stamps: &mut Stamps, extra_file_keys: &HashSet<String>) {
+		let Ok(entries) = std::fs::read_dir(dir) else {
+			return;
+		};
+		let case_sensitive = rotor_tsrs::vfs::osvfs::fs().use_case_sensitive_file_names();
+		for entry in entries.flatten() {
+			let Ok(file_type) = entry.file_type() else {
+				continue;
+			};
+			if file_type.is_dir() {
+				continue;
+			}
+			let name = entry.file_name().to_string_lossy().into_owned();
+			if is_junk_file(&name) || is_generated_file(&name) {
+				continue;
+			}
+			let path = gopath::join(&[dir, &name]);
+			if !is_watchable_read_extension(&name) && !self.extra_read_files.contains(&path) {
+				continue;
+			}
+			if stamps.contains_key(&path)
+				|| (!extra_file_keys.is_empty()
+					&& extra_file_keys.contains(&canonical_watch_key(&path, case_sensitive)))
+			{
+				continue;
+			}
+			let metadata = if file_type.is_symlink() || (cfg!(windows) && !file_type.is_file()) {
+				let Ok(metadata) = std::fs::metadata(&path) else {
+					continue;
+				};
+				if metadata.is_dir() {
+					continue;
+				}
+				metadata
+			} else {
+				let Ok(metadata) = entry.metadata() else {
+					continue;
+				};
+				metadata
+			};
+			stamps.insert(
+				path,
+				FileStamp {
+					exists: true,
+					mod_time: metadata.modified().ok(),
+					size: metadata.len(),
+					digest: None,
+				},
+			);
+		}
 	}
 
 	fn walk(&self, dir: &str, stamps: &mut Stamps) {
@@ -190,9 +358,20 @@ impl TreeWatcher {
 			if is_junk_file(&name) || is_generated_file(&name) {
 				continue;
 			}
-			// The enumeration's own metadata (an lstat), as Go's `entry.Info`.
-			let Ok(metadata) = entry.metadata() else {
-				continue;
+			let metadata = if file_type.is_symlink() || (cfg!(windows) && !file_type.is_file()) {
+				let Ok(metadata) = std::fs::metadata(&path) else {
+					continue;
+				};
+				if metadata.is_dir() {
+					continue;
+				}
+				metadata
+			} else {
+				// The enumeration's own metadata (an lstat), as Go's `entry.Info`.
+				let Ok(metadata) = entry.metadata() else {
+					continue;
+				};
+				metadata
 			};
 			stamps.insert(path.clone(), watch_stamp(&path, &metadata));
 		}
@@ -215,8 +394,37 @@ impl TreeWatcher {
 	}
 }
 
+fn rel_within(root: &str, path: &str, case_sensitive: bool) -> Option<String> {
+	let (root, path) = if case_sensitive {
+		(root.to_owned(), path.to_owned())
+	} else {
+		(root.to_lowercase(), path.to_lowercase())
+	};
+	let rel = gopath::rel(&root, &path).ok()?;
+	if rel == ".." || rel.starts_with(&format!("..{}", std::path::MAIN_SEPARATOR)) {
+		return None;
+	}
+	Some(rel)
+}
+
+fn is_alias(path: &str) -> bool {
+	std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+		let file_type = metadata.file_type();
+		file_type.is_symlink() || cfg!(windows) && !(file_type.is_file() || file_type.is_dir())
+	})
+}
+
+fn canonical_watch_key(path: &str, case_sensitive: bool) -> String {
+	let canonical = canonical_watch_directory(path);
+	if case_sensitive {
+		canonical
+	} else {
+		canonical.to_lowercase()
+	}
+}
+
 /// Files the build writes beside its inputs, which never trigger a rebuild.
-fn is_generated_file(name: &str) -> bool {
+pub fn is_generated_file(name: &str) -> bool {
 	[
 		"flamework.build",
 		rotor_compile::rotortypes::ROTOR_TYPES_FILE_NAME,
@@ -327,8 +535,11 @@ pub fn snapshot_files(files: &[String]) -> Stamps {
 }
 
 /// `pruneStamps`: drops entries under any of `skip_dirs`.
-pub fn prune_stamps(stamps: &mut Stamps, skip_dirs: &[String]) {
+pub fn prune_stamps(stamps: &mut Stamps, skip_dirs: &[String], extra_files: &[String]) {
 	stamps.retain(|path, _| {
+		if extra_files.contains(path) {
+			return true;
+		}
 		let lower = path.to_lowercase();
 		!skip_dirs.iter().any(|dir| {
 			path.eq_ignore_ascii_case(dir)
@@ -422,6 +633,34 @@ pub trait CheckWatchReporter {
 	fn watching(&mut self, files: &dyn Fn() -> usize);
 }
 
+fn prune_removed_dir_stamps(stamps: &mut Stamps, watcher: &TreeWatcher, removed_dirs: &[String]) {
+	if removed_dirs.is_empty() {
+		return;
+	}
+	let case_sensitive = rotor_tsrs::vfs::osvfs::fs().use_case_sensitive_file_names();
+	let key_of = |dir: &str| {
+		let cleaned = gopath::clean(&gopath::from_slash(dir));
+		if case_sensitive {
+			cleaned
+		} else {
+			cleaned.to_lowercase()
+		}
+	};
+	let removed: HashSet<String> = removed_dirs.iter().map(|dir| key_of(dir)).collect();
+	let kept_extra_dirs: HashSet<String> = watcher.extra_dirs.iter().map(|dir| key_of(dir)).collect();
+	stamps.retain(|path, _| {
+		if watcher.extra_files.contains(path) {
+			return true;
+		}
+		let parent = gopath::dir(path);
+		let parent_key = key_of(&parent);
+		if !removed.contains(&parent_key) || kept_extra_dirs.contains(&parent_key) {
+			return true;
+		}
+		watcher.covers_dir(&parent)
+	});
+}
+
 /// `runBuildWatchLoop`: builds, then rebuilds on every settled change to the project tree until
 /// `stop`. Runs on a large stack ([`rotor_tsrs::with_large_stack`]): every build runs on this
 /// thread.
@@ -434,44 +673,85 @@ pub fn run_build_watch_loop(
 	reporter: &mut (dyn BuildWatchReporter + Send),
 ) {
 	let mut watcher = TreeWatcher::new(dir, &[guessed_output_dir(dir, None), include_dir.to_owned()]);
-	watcher.extra_files = rotor_compile::macro_inputs::macro_watch_files(ts_config_path);
+	let mut transformers = TransformerWatchFiles::default();
+	let mut transformer_paths = transformers.refresh(ts_config_path);
+	let explicit_watch_files = |transformer_paths: &[String]| {
+		let mut files = rotor_compile::macro_inputs::macro_watch_files(ts_config_path);
+		files.extend_from_slice(transformer_paths);
+		files
+	};
+	watcher.extra_files = explicit_watch_files(&transformer_paths);
 	// The baseline is taken before the build, so a save during the build still differs from it.
 	let mut baseline = watcher.snapshot();
 	let mut changed: Option<Vec<String>> = None;
+	let mut build_options = options.clone();
+	build_options.skip_fast_noop = true;
+	build_options.track_reads = true;
+	let mut last_reads = BuildReads::default();
 	loop {
 		reporter.build_start(changed.as_deref());
-		let outcome = reporter.run(options, &|options| run_build_here(dir, ts_config_path, options, false));
+		let outcome = reporter.run(&build_options, &|options| {
+			run_build_here(dir, ts_config_path, options, false)
+		});
+		if outcome.error.is_none() {
+			build_options.force_reemit = options.force_reemit;
+		}
 		reporter.build_end(&outcome);
 		crate::memory::trim();
+		let reads = outcome
+			.result
+			.as_ref()
+			.map_or_default(|result| result.read_files.clone());
+		if outcome.error.is_none() {
+			last_reads = reads;
+		} else {
+			last_reads.merge(reads);
+		}
 		// The build names the real output directory; prune the baseline to match, or the now
 		// unwalked entries would read as deletions.
 		watcher.set_skip_dirs(&[guessed_output_dir(dir, outcome.result.as_ref()), include_dir.to_owned()]);
 		drop(outcome);
-		watcher.extra_files = rotor_compile::macro_inputs::macro_watch_files(ts_config_path);
+		let (added_dirs, removed_dirs) = watcher.set_extra_dirs_from_reads(&last_reads);
+		watcher.extra_files = explicit_watch_files(&transformer_paths);
+		prune_stamps(&mut baseline, watcher.skip_dirs(), &watcher.extra_files);
+		prune_removed_dir_stamps(&mut baseline, &watcher, &removed_dirs);
+		for (path, stamp) in watcher.snapshot_extra_dirs(&added_dirs) {
+			baseline.entry(path).or_insert(stamp);
+		}
 		for (path, stamp) in snapshot_files(&watcher.extra_files) {
 			baseline.entry(path).or_insert(stamp);
 		}
-		prune_stamps(&mut baseline, watcher.skip_dirs());
 		let count = baseline.len();
 		reporter.idle(&|| count);
 		if changed.is_none() {
 			reporter.watching(&|| count);
 		}
 		let mut interval = MIN_INTERVAL;
-		let watcher = std::cell::RefCell::new(&mut watcher);
+		let polling = std::cell::RefCell::new(&mut watcher);
 		let next = await_changes(
 			stop,
 			&mut || {
-				interval = watcher.borrow().interval();
+				interval = polling.borrow().interval();
 				interval
 			},
-			&mut || watcher.borrow_mut().snapshot(),
+			&mut || polling.borrow_mut().snapshot(),
 			baseline,
 		);
 		let Some((next, paths)) = next else {
 			return;
 		};
 		baseline = next;
+		let resolved = transformers.refresh(ts_config_path);
+		let entries_changed = resolved != transformer_paths;
+		if entries_changed || paths.iter().any(|path| transformer_paths.contains(path)) {
+			restart_project_sidecar(ts_config_path);
+			build_options.force_reemit = true;
+		}
+		if entries_changed {
+			watcher.extra_files = explicit_watch_files(&resolved);
+			baseline = merge_pre_stamps(watcher.snapshot(), &baseline);
+			transformer_paths = resolved;
+		}
 		changed = Some(paths);
 	}
 }
@@ -1088,7 +1368,7 @@ mod tests {
 			(&path(&["proj", "distance.ts"]), stamp(0)),
 			(&path(&["proj", "include", "r.lu"]), stamp(0)),
 		]);
-		prune_stamps(&mut entries, &[out, path(&["proj", "include"])]);
+		prune_stamps(&mut entries, &[out, path(&["proj", "include"])], &[]);
 		let mut kept: Vec<&String> = entries.keys().collect();
 		kept.sort();
 		assert_eq!(kept, [&path(&["proj", "distance.ts"]), &path(&["proj", "src", "a.ts"])]);
@@ -1248,5 +1528,204 @@ mod tests {
 				text(&root.join("rotor.toml")),
 			]
 		);
+	}
+
+	fn symlink_dir(target: &Path, link: &Path) {
+		std::fs::create_dir_all(link.parent().expect("link parent")).expect("mkdir");
+		#[cfg(unix)]
+		std::os::unix::fs::symlink(target, link).expect("symlink dir");
+		#[cfg(windows)]
+		std::os::windows::fs::symlink_dir(target, link).expect("symlink dir");
+	}
+
+	fn symlink_file(target: &Path, link: &Path) {
+		std::fs::create_dir_all(link.parent().expect("link parent")).expect("mkdir");
+		#[cfg(unix)]
+		std::os::unix::fs::symlink(target, link).expect("symlink file");
+		#[cfg(windows)]
+		std::os::windows::fs::symlink_file(target, link).expect("symlink file");
+	}
+
+	#[test]
+	fn tree_watcher_watches_external_read_dirs_and_symlinks() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let base = rotor_support::fsutil::real_path(dir.path()).expect("real path");
+		let app = base.join("app");
+		let lib = base.join("lib");
+		let shared = base.join("shared");
+		let linked_file = base.join("linked-file.ts");
+
+		write(&app.join("src/main.ts"), "export {};\n");
+		write(&app.join("out/main.luau"), "-- out\n");
+		write(&app.join(".rotor/cache.bin"), "cache");
+		write(&lib.join("out/index.d.ts"), "export declare function f(): number;\n");
+		write(&lib.join("out/README.md"), "# readme\n");
+		write(&lib.join("out/init.luau"), "return {}\n");
+		write(&shared.join("helper.ts"), "export const v = 1;\n");
+		write(&linked_file, "export const l = 1;\n");
+		symlink_dir(&shared, &app.join("src/shared"));
+		symlink_file(&linked_file, &app.join("src/linked.ts"));
+		symlink_dir(&lib, &app.join("node_modules/@repro/lib"));
+
+		let mut watcher = TreeWatcher::new(&text(&app), &[text(&app.join("out"))]);
+		let reads = rotor_tsrs::BuildReads {
+			files: vec![
+				text(&app.join("src/main.ts")),
+				text(&app.join("out/main.luau")),
+				text(&app.join(".rotor/cache.bin")),
+				text(&app.join("node_modules/@repro/lib/out/index.d.ts")),
+				text(&lib.join("out/index.d.ts")),
+				text(&app.join("src/shared/helper.ts")),
+				text(&shared.join("helper.ts")),
+				text(&app.join("src/linked.ts")),
+			],
+			probed_files: Vec::new(),
+		};
+		let (added, removed) = watcher.set_extra_dirs_from_reads(&reads);
+		assert_eq!(removed, Vec::<String>::new());
+		assert_eq!(added, watcher.extra_dirs());
+		assert_eq!(
+			watcher.extra_dirs(),
+			[
+				text(&app.join("node_modules/@repro/lib/out")),
+				text(&app.join("src/shared")),
+			]
+		);
+
+		let before = watcher.snapshot();
+		assert!(before.contains_key(&text(&app.join("node_modules/@repro/lib/out/index.d.ts"))));
+		assert!(before.contains_key(&text(&app.join("src/shared/helper.ts"))));
+		assert!(before.contains_key(&text(&app.join("src/linked.ts"))));
+		assert!(!before.contains_key(&text(&lib.join("out/README.md"))));
+		assert!(!before.contains_key(&text(&lib.join("out/init.luau"))));
+		assert!(!before.contains_key(&text(&app.join("node_modules/@repro/lib/out/README.md"))));
+
+		write(
+			&lib.join("out/index.d.ts"),
+			"export declare function f(): string | undefined;\n",
+		);
+		assert_eq!(
+			diff_stamps(&before, &watcher.snapshot()),
+			[text(&app.join("node_modules/@repro/lib/out/index.d.ts"))]
+		);
+
+		let mid = watcher.snapshot();
+		write(&shared.join("helper.ts"), "export const v = 2000;\n");
+		assert_eq!(
+			diff_stamps(&mid, &watcher.snapshot()),
+			[text(&app.join("src/shared/helper.ts"))]
+		);
+
+		let mid2 = watcher.snapshot();
+		write(&linked_file, "export const l = 2000;\n");
+		assert_eq!(
+			diff_stamps(&mid2, &watcher.snapshot()),
+			[text(&app.join("src/linked.ts"))]
+		);
+
+		let mid3 = watcher.snapshot();
+		let extra_dts = lib.join("out/extra.d.ts");
+		write(&extra_dts, "export const e = 1;\n");
+		assert_eq!(
+			diff_stamps(&mid3, &watcher.snapshot()),
+			[text(&app.join("node_modules/@repro/lib/out/extra.d.ts"))]
+		);
+
+		let mid4 = watcher.snapshot();
+		std::fs::remove_file(&extra_dts).expect("remove");
+		assert_eq!(
+			diff_stamps(&mid4, &watcher.snapshot()),
+			[text(&app.join("node_modules/@repro/lib/out/extra.d.ts"))]
+		);
+	}
+
+	#[test]
+	fn compute_external_watch_dirs_skips_shallow_and_missing_node_modules() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let base = rotor_support::fsutil::real_path(dir.path()).expect("real path");
+		let app = base.join("ws/app");
+		write(&app.join("src/main.ts"), "export {};\n");
+		write(&base.join("ws/tsconfig.base.json"), "{}\n");
+		std::fs::create_dir_all(app.join("node_modules")).expect("mkdir");
+
+		let reads = rotor_tsrs::BuildReads {
+			files: vec![text(&base.join("ws/tsconfig.base.json"))],
+			probed_files: vec![
+				"/package.json".to_owned(),
+				"/Users/package.json".to_owned(),
+				text(&base.join("ws/package.json")),
+				text(&base.join("node_modules/@types/foo/index.d.ts")),
+				text(&app.join("node_modules/@types/bar/index.d.ts")),
+				text(&base.join("ws/shared/missing.d.ts")),
+			],
+		};
+		let watcher = TreeWatcher::new(&text(&app), &[]);
+		let dirs = rotor_compile::solution_watch::compute_external_watch_dirs(
+			&text(&app),
+			&reads,
+			&|d| watcher.covers_dir(d),
+			&|d| watcher.is_excluded_dir(d),
+		);
+		assert_eq!(
+			dirs,
+			[
+				text(&base.join("ws")),
+				text(&app.join("node_modules/@types/bar")),
+				text(&base.join("ws/shared")),
+			]
+		);
+	}
+
+	#[test]
+	fn tree_watcher_external_dir_polling_performance() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let base = rotor_support::fsutil::real_path(dir.path()).expect("real path");
+		let app = base.join("app");
+		write(&app.join("src/main.ts"), "export {};\n");
+
+		let mut read_files = Vec::new();
+		let mut pkg_jsons = Vec::new();
+		for pkg in 0..100 {
+			let pkg_dir = base.join(format!("ext/pkg_{pkg:03}/out"));
+			let pkg_json = pkg_dir.join("package.json");
+			write(&pkg_json, "{}\n");
+			pkg_jsons.push(text(&pkg_json));
+			for file in 0..10 {
+				let dts = pkg_dir.join(format!("mod_{file}.d.ts"));
+				write(&dts, "export declare const x: number;\n");
+				if file == 0 {
+					read_files.push(text(&dts));
+				}
+			}
+			for extra in 0..5 {
+				write(&pkg_dir.join(format!("doc_{extra}.md")), "doc\n");
+			}
+			if pkg == 0 {
+				write(&pkg_dir.join("nested/ignored.d.ts"), "export {};\n");
+			}
+		}
+
+		let mut watcher = TreeWatcher::new(&text(&app), &[]);
+		watcher.set_extra_dirs_from_reads(&rotor_tsrs::BuildReads {
+			files: read_files,
+			probed_files: Vec::new(),
+		});
+		assert_eq!(watcher.extra_dirs().len(), 100);
+
+		let first = watcher.snapshot();
+		assert_eq!(first.len(), 1101);
+		for pkg_json in &pkg_jsons {
+			assert!(
+				first
+					.get(pkg_json)
+					.expect("external package.json stamped")
+					.digest
+					.is_none(),
+				"expected metadata-only stamp without SHA-256 for {pkg_json}"
+			);
+		}
+		let second = watcher.snapshot();
+		assert_eq!(diff_stamps(&first, &second), Vec::<String>::new());
+		assert!((MIN_INTERVAL..=MAX_INTERVAL).contains(&watcher.interval()));
 	}
 }

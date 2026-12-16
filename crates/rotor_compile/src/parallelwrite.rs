@@ -1,24 +1,39 @@
 //! `parallelwrite.go`: the write worker pool. Output writes are independent file I/O, so they fan
 //! out across workers (Windows writes are far slower per syscall than macOS/APFS).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::compile::Error;
 
 /// `writeConcurrencyCap`
 pub(crate) const WRITE_CONCURRENCY_CAP: usize = 256;
-/// `writeConcurrencyDefault`
-pub(crate) const WRITE_CONCURRENCY_DEFAULT: usize = 8;
+/// `writeConcurrencyDefault`: 4 on Unix/macOS avoids APFS metadata lock contention; 8 on Windows
+/// hides higher per-file `CreateFileW`/Defender latency.
+pub(crate) const WRITE_CONCURRENCY_DEFAULT: usize = if cfg!(windows) { 8 } else { 4 };
 /// `writeSyncCutoff`: fewer jobs than this run sequentially.
 pub(crate) const WRITE_SYNC_CUTOFF: usize = 16;
-
-/// One write job.
-pub(crate) type Job<'a> = Box<dyn FnOnce() -> Result<(), Error> + Send + 'a>;
 
 /// `writeWorkers`: `RBXTSC_WRITE_CONCURRENCY`, then `ROTOR_WRITE_WORKERS`, then 8.
 pub(crate) fn write_workers() -> usize {
 	write_workers_from(|name| std::env::var(name).ok())
+}
+
+/// Scales write concurrency up to 6 workers on Unix when writes span at least 4 distinct parent
+/// directories and at least 64 files (disjoint directories avoid APFS inode-lock contention without
+/// triggering kernel lock thrashing), unless overridden via `RBXTSC_WRITE_CONCURRENCY` or
+/// `ROTOR_WRITE_WORKERS`.
+pub(crate) fn write_workers_for_dirs(dir_count: usize, file_count: usize) -> usize {
+	for name in ["RBXTSC_WRITE_CONCURRENCY", "ROTOR_WRITE_WORKERS"] {
+		if let Some(workers) = std::env::var(name).ok().and_then(|raw| parse_write_concurrency(&raw)) {
+			return workers;
+		}
+	}
+	if cfg!(not(windows)) && dir_count >= 4 && file_count >= 64 {
+		let cpus = std::thread::available_parallelism().map_or(WRITE_CONCURRENCY_DEFAULT, std::num::NonZero::get);
+		return dir_count.min(cpus).clamp(WRITE_CONCURRENCY_DEFAULT, 6);
+	}
+	WRITE_CONCURRENCY_DEFAULT
 }
 
 /// [`write_workers`] over an environment lookup.
@@ -62,45 +77,64 @@ fn parse_go_float(raw: &str) -> Option<f64> {
 	raw.parse::<f64>().ok()
 }
 
-/// `parallelize`: runs `jobs` on up to `workers` workers. After the first error the queued jobs
-/// are skipped; running ones finish. Returns the first error.
-pub(crate) fn parallelize(workers: usize, jobs: Vec<Job<'_>>) -> Result<(), Error> {
+/// Runs `work` over `items` using up to `workers` worker threads when `items.len() >= cutoff`,
+/// accumulating into per-worker `A` values and returning them without per-item heap or mutex
+/// overhead.
+pub(crate) fn parallel_fold_with_cutoff<T: Sync, A: Default + Send>(
+	workers: usize,
+	cutoff: usize,
+	items: &[T],
+	work: impl Fn(&mut A, &T) -> Result<(), Error> + Sync,
+) -> Result<Vec<A>, Error> {
 	let workers = workers.min(WRITE_CONCURRENCY_CAP);
-	if workers <= 1 || jobs.len() < WRITE_SYNC_CUTOFF {
-		for job in jobs {
-			job()?;
+	if workers <= 1 || items.len() < cutoff || items.len() <= 1 {
+		let mut acc = A::default();
+		for item in items {
+			work(&mut acc, item)?;
 		}
-		return Ok(());
+		return Ok(vec![acc]);
 	}
-	let queue: Vec<Mutex<Option<Job<'_>>>> = jobs.into_iter().map(|job| Mutex::new(Some(job))).collect();
+	let worker_count = workers.min(items.len());
 	let next = AtomicUsize::new(0);
+	let failed = AtomicBool::new(false);
 	let first: Mutex<Option<Error>> = Mutex::new(None);
-	rotor_tsrs::threads::scope(|scope| {
-		for _ in 0..workers {
-			scope.spawn(|| {
-				loop {
-					let index = next.fetch_add(1, Ordering::Relaxed);
-					let Some(slot) = queue.get(index) else {
-						return;
-					};
-					let Some(job) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else {
-						continue;
-					};
-					if first.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
-						continue;
-					}
-					if let Err(error) = job() {
-						let mut first = first.lock().unwrap_or_else(PoisonError::into_inner);
-						if first.is_none() {
-							*first = Some(error);
-						}
-					}
+	let run_worker = || {
+		let mut acc = A::default();
+		loop {
+			if failed.load(Ordering::Relaxed) {
+				break;
+			}
+			let index = next.fetch_add(1, Ordering::Relaxed);
+			let Some(item) = items.get(index) else {
+				break;
+			};
+			if let Err(error) = work(&mut acc, item) {
+				failed.store(true, Ordering::Relaxed);
+				let mut guard = first.lock().unwrap_or_else(PoisonError::into_inner);
+				if guard.is_none() {
+					*guard = Some(error);
 				}
-			});
+				drop(guard);
+				break;
+			}
 		}
+		acc
+	};
+	let results = rotor_tsrs::threads::scope_io(|scope| {
+		let handles: Vec<_> = (1..worker_count).map(|_| scope.spawn(run_worker)).collect();
+		let mut results = Vec::with_capacity(worker_count);
+		results.push(run_worker());
+		for handle in handles {
+			results.push(
+				handle
+					.join()
+					.unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+			);
+		}
+		results
 	});
-	first
-		.into_inner()
-		.unwrap_or_else(PoisonError::into_inner)
-		.map_or(Ok(()), Err)
+	if let Some(error) = first.into_inner().unwrap_or_else(PoisonError::into_inner) {
+		return Err(error);
+	}
+	Ok(results)
 }

@@ -13,7 +13,7 @@ use crate::compile::Error;
 use crate::project::{Cancellation, lock};
 use crate::sidecar::{
 	SidecarCallStats, SidecarResult, run_transformer_sidecar_call, run_transformer_sidecar_shard, sidecar_failure,
-	sidecar_response_timeout, sidecar_slot_for, spawn_sidecar_session,
+	sidecar_response_timeout, sidecar_shard_slot_for, spawn_sidecar_session,
 };
 use crate::transformer_host::{
 	TransformerCall, TransformerRequest, TransformerResponse, canonical_transformer_request_paths,
@@ -214,17 +214,12 @@ pub(crate) fn warm_transformer_sidecar_shards(
 		operation: "warm".to_owned(),
 		ts_config_path: gopath::from_slash(&sidecar_config_path).into_owned(),
 		project_dir: gopath::from_slash(&dir_path).into_owned(),
-		plugins: plugins.map(<[String]>::to_vec).unwrap_or_default(),
+		plugins: plugins.map_or_default(<[String]>::to_vec),
 		..TransformerRequest::default()
 	}
 	.to_json();
 	for shard in 0..sidecar_shard_count(file_count) {
-		let slot_key = if shard > 0 {
-			format!("{key}#{shard}")
-		} else {
-			key.clone()
-		};
-		let mut guard = sidecar_slot_for(&slot_key).acquire();
+		let mut guard = sidecar_shard_slot_for(&key, shard).acquire();
 		let dir_path = dir_path.clone();
 		let sidecar_dir = sidecar_dir.clone();
 		let payload = payload.clone();

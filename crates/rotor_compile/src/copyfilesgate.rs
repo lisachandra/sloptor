@@ -14,7 +14,8 @@ use rotor_tsrs::compiler::Program;
 use crate::compile::Error;
 use crate::gojson::{self, Value};
 use crate::incremental_manifest::normalize_source_file_path;
-use crate::output::is_compilable_file;
+use crate::output::is_compilable_file_extension;
+use crate::output_stamps::FileStamp;
 
 /// `copyFilesManifestVersion`
 const COPY_FILES_MANIFEST_VERSION: i64 = 2;
@@ -177,12 +178,13 @@ pub(crate) fn mtime_ms(metadata: &fs::Metadata) -> i64 {
 /// The directory walk of `buildCopyFilesManifest`.
 fn walk(
 	dir: &str,
+	known_info: Option<fs::Metadata>,
 	manifest: &mut CopyFilesManifest,
 	normalized_out_dir: &str,
 	declaration: bool,
 	path_translator: &PathTranslator,
 ) {
-	let Ok(info) = fs::metadata(dir) else {
+	let Some(info) = known_info.or_else(|| fs::metadata(dir).ok()) else {
 		return;
 	};
 	if !info.is_dir() {
@@ -192,10 +194,15 @@ fn walk(
 		path: dir.to_owned(),
 		mtime_ms: mtime_ms(&info),
 	});
-	let Ok(entries) = crate::packageexports::read_dir_sorted(dir) else {
+	let Ok(dir_iter) = fs::read_dir(dir) else {
 		return;
 	};
-	for name in entries {
+	let mut entries: Vec<(String, std::io::Result<fs::FileType>)> = dir_iter
+		.filter_map(Result::ok)
+		.map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.file_type()))
+		.collect();
+	entries.sort_by(|left, right| left.0.cmp(&right.0));
+	for (name, file_type) in entries {
 		if name == "node_modules" {
 			continue;
 		}
@@ -203,11 +210,29 @@ fn walk(
 		if gopath::clean(&item_path) == normalized_out_dir {
 			continue;
 		}
+		if let Ok(ft) = &file_type
+			&& ft.is_file()
+		{
+			if item_path.ends_with(".d.ts") {
+				if !declaration {
+					continue;
+				}
+			} else if is_compilable_file_extension(&item_path) {
+				continue;
+			}
+		}
 		let Ok(info) = fs::metadata(&item_path) else {
 			continue;
 		};
 		if info.is_dir() {
-			walk(&item_path, manifest, normalized_out_dir, declaration, path_translator);
+			walk(
+				&item_path,
+				Some(info),
+				manifest,
+				normalized_out_dir,
+				declaration,
+				path_translator,
+			);
 			continue;
 		}
 		if !info.is_file() {
@@ -217,7 +242,7 @@ fn walk(
 			if !declaration {
 				continue;
 			}
-		} else if is_compilable_file(&item_path) {
+		} else if is_compilable_file_extension(&item_path) {
 			continue;
 		}
 		let dest = path_translator.get_output_path(&item_path);
@@ -250,6 +275,7 @@ pub(crate) fn build_copy_files_manifest(
 	for root_dir in root_dirs {
 		walk(
 			&gopath::clean(root_dir),
+			None,
 			&mut manifest,
 			&normalized_out_dir,
 			declaration,
@@ -260,10 +286,14 @@ pub(crate) fn build_copy_files_manifest(
 }
 
 /// `writeCopyFilesManifest`: atomic, and skipped when the file already holds the bytes.
-fn write_copy_files_manifest(path: &str, manifest: &CopyFilesManifest) -> Result<(), Error> {
+fn write_copy_files_manifest(path: &str, manifest: &CopyFilesManifest) -> Result<(Option<FileStamp>, [u8; 32]), Error> {
+	use sha2::{Digest, Sha256};
+
 	let data = manifest.to_json();
+	let digest: [u8; 32] = Sha256::digest(data.as_bytes()).into();
 	if fsutil::same_contents(path, data.as_bytes()) {
-		return Ok(());
+		let stamp = fs::symlink_metadata(path).ok().and_then(|meta| FileStamp::of(&meta));
+		return Ok((stamp, digest));
 	}
 	let dir = gopath::dir(path);
 	fsutil::mkdir_all(&dir, 0o755).map_err(|error| {
@@ -284,7 +314,8 @@ fn write_copy_files_manifest(path: &str, manifest: &CopyFilesManifest) -> Result
 		.map_err(|error| Error::message(format!("set copy-files manifest permissions: {error}")))?;
 	temp.persist(path)
 		.map_err(|error| Error::message(format!("replace copy-files manifest: {}", error.error)))?;
-	Ok(())
+	let stamp = fs::symlink_metadata(path).ok().and_then(|meta| FileStamp::of(&meta));
+	Ok((stamp, digest))
 }
 
 /// `tryLoadCopyFilesManifest`: the manifest when it matches this compiler, key and option.
@@ -315,6 +346,10 @@ pub(crate) struct CopyFilesGateOutputs {
 	pub(crate) skip_cleanup: bool,
 	pub(crate) skip_copy_files: bool,
 	pub(crate) owned_outputs: Vec<String>,
+	/// Directories walked by the gate (populated on both hit and miss for fast-noop).
+	pub(crate) watched_dirs: Vec<String>,
+	/// Non-compiled `(src, dest)` file pairs tracked by the gate (for fast-noop).
+	pub(crate) watched_files: Vec<(String, String)>,
 	/// Writes the refreshed manifest after the build.
 	pub(crate) persist: Option<(String, CopyFilesManifest)>,
 }
@@ -322,14 +357,21 @@ pub(crate) struct CopyFilesGateOutputs {
 impl CopyFilesGateOutputs {
 	/// The gate's `Persist`: refreshes the copies' mtimes and writes the manifest.
 	pub(crate) fn persist(&self) -> Result<(), Error> {
+		self.persist_with_stamp().map(|_| ())
+	}
+
+	/// Like [`Self::persist`], also returning the written manifest's post-persist stamp and
+	/// SHA-256 digest when written.
+	pub(crate) fn persist_with_stamp(&self) -> Result<Option<(FileStamp, [u8; 32])>, Error> {
 		let Some((cache_path, current)) = &self.persist else {
-			return Ok(());
+			return Ok(None);
 		};
 		let mut current = current.clone();
 		for entry in &mut current.files {
 			entry.dest_mtime_ms = fs::metadata(&entry.dest).map_or(0, |info| mtime_ms(&info));
 		}
-		write_copy_files_manifest(cache_path, &current)
+		let (stamp, digest) = write_copy_files_manifest(cache_path, &current)?;
+		Ok(stamp.map(|stamp| (stamp, digest)))
 	}
 }
 
@@ -396,6 +438,12 @@ pub(crate) fn load_copy_files_gate_pre_build(inputs: &CopyFilesGateInputs<'_>) -
 			skip_cleanup: true,
 			skip_copy_files: true,
 			owned_outputs: copy_files_destinations(&cached.files),
+			watched_dirs: cached.dirs.iter().map(|entry| entry.path.clone()).collect(),
+			watched_files: cached
+				.files
+				.iter()
+				.map(|entry| (entry.src.clone(), entry.dest.clone()))
+				.collect(),
 			persist: None,
 		};
 	}
@@ -407,9 +455,17 @@ pub(crate) fn load_copy_files_gate_pre_build(inputs: &CopyFilesGateInputs<'_>) -
 		inputs.path_translator,
 	);
 	let owned_outputs = copy_files_destinations(&current.files);
+	let watched_dirs: Vec<String> = current.dirs.iter().map(|entry| entry.path.clone()).collect();
+	let watched_files: Vec<(String, String)> = current
+		.files
+		.iter()
+		.map(|entry| (entry.src.clone(), entry.dest.clone()))
+		.collect();
 	let Some(cached) = cached else {
 		return CopyFilesGateOutputs {
 			owned_outputs,
+			watched_dirs,
+			watched_files,
 			persist: Some((cache_path, current)),
 			..CopyFilesGateOutputs::default()
 		};
@@ -421,6 +477,8 @@ pub(crate) fn load_copy_files_gate_pre_build(inputs: &CopyFilesGateInputs<'_>) -
 		skip_cleanup: dirs_match && files_match && dests_valid && inputs.snapshot.changed_file_paths.is_empty(),
 		skip_copy_files: files_match && dests_valid,
 		owned_outputs,
+		watched_dirs,
+		watched_files,
 		persist: Some((cache_path, current)),
 	}
 }

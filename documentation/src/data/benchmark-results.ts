@@ -8,16 +8,17 @@ export type ProjectComparison = ScenarioReport["comparisons"][number];
 
 export type ToolStatistics = ProjectComparison["sloptor"];
 
-export const RIVAL_NAMES = ["rbxtsgo", "rbxtsc"] as const;
+export const RIVAL_NAMES = ["rbxtsgo", "rbxtsc-rs", "rbxts-rs", "rbxtsc"] as const;
 
 export type RivalName = (typeof RIVAL_NAMES)[number];
 
-export const SCENARIO_NAMES = ["cold", "incremental"] as const;
+export const SCENARIO_NAMES = ["cold", "edit", "incremental"] as const;
 
 export type ScenarioName = (typeof SCENARIO_NAMES)[number];
 
 export const SCENARIO_LABELS: Readonly<Record<ScenarioName, string>> = {
 	cold: "Cold build",
+	edit: "One-file edit",
 	incremental: "No-op rebuild",
 };
 
@@ -45,6 +46,30 @@ export function getRival({ project, rivals }: ProjectComparison, name: RivalName
 	}
 
 	return rival;
+}
+
+/**
+ * A tool that exited non-zero never built the project, so its timing is how
+ * fast it gave up and says nothing about building.
+ *
+ * @param tool - The measured tool.
+ * @returns Whether every run succeeded.
+ */
+export function hasTiming(tool: ToolStatistics): boolean {
+	return tool.failed === 0;
+}
+
+/**
+ * Lists the projects a tool failed to build in a scenario.
+ *
+ * @param scenario - The scenario to look in.
+ * @param name - The rival to look for.
+ * @returns The project names, in benchmark order.
+ */
+export function getFailedProjects(scenario: ScenarioName, name: RivalName): ReadonlyArray<string> {
+	return getReport(scenario).comparisons.flatMap((comparison) =>
+		hasTiming(getRival(comparison, name)) ? [] : [comparison.project],
+	);
 }
 
 export function getToolVersion(name: string): string {

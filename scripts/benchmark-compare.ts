@@ -1,15 +1,22 @@
 #!/usr/bin/env bun
 
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import nodePath from "node:path";
 import process from "node:process";
 import { EnumType } from "@cliffy/command";
 import { type } from "arktype";
-import { exec } from "tinyexec";
 
 import { renderScenario, renderSummary, renderTitle } from "$utilities/benchmark-render-utilities";
 import { getComparison, isHyperfineOutput, RIVALS, SCENARIOS } from "$utilities/benchmark-statistics-utilities";
+import {
+	compareDirectory,
+	quoteForHyperfine,
+	RBXTS_RS_TSCONFIG_NAME,
+	resolveRivalsAsync,
+	resolveSloptorAsync,
+	runAsync,
+} from "$utilities/benchmark-tool-utilities";
 import { createScriptCommand, parseScriptArgumentsAsync } from "$utilities/command-utilities";
 
 import type {
@@ -18,55 +25,55 @@ import type {
 	MachineInfo,
 	ProjectComparison,
 	ProjectSize,
-	Rival,
 	Scenario,
 	ScenarioReport,
 } from "$utilities/benchmark-statistics-utilities";
+import type { BenchmarkTool } from "$utilities/benchmark-tool-utilities";
 
-interface BenchmarkOptions {
+/** What a single hyperfine invocation needs. */
+interface MeasureOptions {
 	readonly checkers: number;
 	readonly out: string;
-	readonly rbxtsgo: string;
 	readonly reuse: boolean;
-	readonly rivals: ReadonlyArray<Rival>;
 	readonly runs: number;
-	readonly scenario: Scenario;
-	readonly sloptor: string;
+	readonly tools: ReadonlyArray<BenchmarkTool>;
 	readonly warmup: number;
 }
 
-interface ToolCommandOptions {
+interface ScenarioOptions extends MeasureOptions {
+	readonly projects: ReadonlyArray<string>;
+}
+
+interface SummaryOptions {
 	readonly checkers: number;
-	readonly directory: string;
-	readonly rbxtsgo: string;
-	readonly rivals: ReadonlyArray<Rival>;
-	readonly sloptor: string;
+	readonly file: string;
+	readonly projects: ReadonlyArray<string>;
+	readonly reports: ReadonlyArray<ScenarioReport>;
+	readonly tools: ReadonlyArray<BenchmarkTool>;
+	readonly warmup: number;
 }
 
 const DEFAULT_PROJECTS = ["hello", "algorithms", "containers", "async", "roblox-api", "obby", "wide"];
 
-const repositoryRoot = nodePath.resolve(import.meta.dirname, "..");
-const compareDirectory = nodePath.join(repositoryRoot, "benchmarks", "compare");
+// Only the keys rewritten for rbxts-rs are declared; arktype keeps the rest.
+const parseTsconfig = type("string.json.parse").to({
+	"compilerOptions?": { "baseUrl?": "string" },
+});
 
-async function runAsync(command: string, parameters: ReadonlyArray<string>): Promise<string> {
-	const result = await exec(command, [...parameters], {
-		nodeOptions: { cwd: repositoryRoot },
-		throwOnError: true,
-	});
+// Everything a build leaves behind, so a cold run starts from nothing.
+const BUILD_OUTPUTS = ["out", "include", ".rotor"];
 
-	return result.stdout.trim();
-}
+const { command, log } = createScriptCommand(
+	"1.5.0",
+	"Benchmarks sloptor against rivals on the fixtures in benchmarks/compare. Defaults to building and running the local release sloptor binary; pass --use-mise to opt into mise's sloptor. Needs hyperfine 2.x, mise for rbxtsgo, and `pnpm install --ignore-workspace` run once inside each fixture for rbxtsc. rbxtsc-rs has no releases, so it is cloned and built into ~/.cache/sloptor-benchmark unless you pass --rbxtsc-rs.",
+);
 
 async function cleanAsync(project: string): Promise<void> {
 	await Promise.all(
-		["out", "include", ".rotor"].map(async (name) => {
+		BUILD_OUTPUTS.map(async (name) => {
 			await rm(nodePath.join(compareDirectory, project, name), { force: true, recursive: true });
 		}),
 	);
-}
-
-function getInstalledVersion(binary: string): string {
-	return nodePath.basename(nodePath.dirname(binary));
 }
 
 function getMachineInfo(): MachineInfo {
@@ -88,41 +95,6 @@ async function getProjectSizeAsync(name: string): Promise<ProjectSize> {
 	return { name, files: files.length, lines };
 }
 
-async function getRbxtscVersionAsync(projects: ReadonlyArray<string>): Promise<string> {
-	const [project = DEFAULT_PROJECTS[0] ?? "hello"] = projects;
-	return runAsync(nodePath.join(compareDirectory, project, "node_modules", ".bin", "rbxtsc"), ["--version"]);
-}
-
-function getRivalCommand(rival: Rival, { checkers, directory, rbxtsgo }: ToolCommandOptions): string {
-	switch (rival) {
-		// Installed per fixture as a devDependency, like a user's project.
-		case "rbxtsc":
-			return `${directory}/node_modules/.bin/rbxtsc -p ${directory}`;
-
-		case "rbxtsgo":
-			return `${rbxtsgo} -p ${directory} -checkers ${checkers}`;
-
-		default:
-			throw new Error(`Unknown rival: ${String(rival satisfies never)}`);
-	}
-}
-
-function getToolParameters(options: ToolCommandOptions): ReadonlyArray<string> {
-	const { checkers, directory, rivals, sloptor } = options;
-
-	return [
-		"-n",
-		"sloptor",
-		`${sloptor} build -p ${directory} --checkers ${checkers}`,
-		...rivals.flatMap((rival) => ["-n", rival, getRivalCommand(rival, options)]),
-	];
-}
-
-async function writeSummaryAsync(path: string, summary: BenchmarkSummary): Promise<void> {
-	await mkdir(nodePath.dirname(path), { recursive: true });
-	await writeFile(path, `${JSON.stringify(summary, undefined, "\t")}\n`);
-}
-
 async function readHyperfineOutputAsync(path: string): Promise<HyperfineOutput> {
 	const parsed = isHyperfineOutput(JSON.parse(await readFile(path, "utf8")));
 	if (parsed instanceof type.errors) {
@@ -132,39 +104,209 @@ async function readHyperfineOutputAsync(path: string): Promise<HyperfineOutput> 
 	return parsed;
 }
 
-async function runBenchmarkAsync(
+/**
+ * Preferred leaf entrypoint paths checked in order for the one-file-edit
+ * scenario.
+ */
+const LEAF_EDIT_CANDIDATES = [
+	nodePath.join("src", "main.ts"),
+	nodePath.join("src", "client", "main.ts"),
+	nodePath.join("src", "client", "main.client.ts"),
+];
+
+async function checkFileExistsAsync(path: string): Promise<boolean> {
+	try {
+		await access(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function resolveEditTargetAsync(directory: string): Promise<string> {
+	for (const relative of LEAF_EDIT_CANDIDATES) {
+		const candidate = nodePath.join(directory, relative);
+		// oxlint-disable-next-line no-await-in-loop -- checking 3 preferred paths in priority order
+		if (await checkFileExistsAsync(candidate)) return candidate;
+	}
+
+	const source = nodePath.join(directory, "src");
+	const entries = await readdir(source, { recursive: true });
+	const [first] = entries
+		.filter((entry) => entry.endsWith(".ts") && !entry.endsWith(".d.ts"))
+		.toSorted((left, right) => left.localeCompare(right));
+
+	if (first === undefined) {
+		throw new Error(`No TypeScript source file found under ${source}`);
+	}
+
+	return nodePath.join(source, first);
+}
+
+interface EditFixtureState {
+	readonly originalContent: string;
+	readonly prepareCommand: string;
+	readonly targetFile: string;
+	readonly tempDirectory: string;
+}
+
+async function setupEditFixtureAsync(directory: string): Promise<EditFixtureState> {
+	const targetFile = await resolveEditTargetAsync(directory);
+	const originalContent = await readFile(targetFile, "utf8");
+	const temporaryDirectory = await mkdtemp(nodePath.join(os.tmpdir(), "sloptor-bench-edit-"));
+	const baseFile = nodePath.join(temporaryDirectory, "base.ts");
+	const tickFile = nodePath.join(temporaryDirectory, "tick");
+
+	await writeFile(baseFile, originalContent, "utf8");
+	await writeFile(tickFile, "0", "utf8");
+
+	const quotedBase = quoteForHyperfine(baseFile);
+	const quotedTick = quoteForHyperfine(tickFile);
+	const quotedTarget = quoteForHyperfine(targetFile);
+
+	const prepareCommand =
+		process.platform === "win32"
+			? `bun -e ${quoteForHyperfine(
+					`const fs=require("node:fs");const t=Number(fs.readFileSync(${JSON.stringify(tickFile)},"utf8"))+1;fs.writeFileSync(${JSON.stringify(tickFile)},String(t));fs.writeFileSync(${JSON.stringify(targetFile)},fs.readFileSync(${JSON.stringify(baseFile)},"utf8")+"\\nconst __benchmarkEditTick = "+t+";\\n");`,
+				)}`
+			: `t=$(( $(cat ${quotedTick}) + 1 )); printf '%s' "$t" > ${quotedTick}; { cat ${quotedBase}; printf '\\nconst __benchmarkEditTick = %s;\\n' "$t"; } > ${quotedTarget}`;
+
+	return { originalContent, prepareCommand, targetFile, tempDirectory: temporaryDirectory };
+}
+
+/**
+ * A cold build starts from nothing, so each run wipes the build outputs first.
+ * A one-file-edit rebuild mutates a single leaf source file before every run.
+ * A no-op rebuild leaves the previous run's outputs where they are.
+ *
+ * @param scenario - The scenario being measured.
+ * @param directory - The fixture's directory.
+ * @param editPrepare - The prepare command for the `edit` scenario, when active.
+ * @returns The hyperfine flags that prepare each run.
+ */
+function getPrepareParameters(scenario: Scenario, directory: string, editPrepare?: string): ReadonlyArray<string> {
+	if (scenario === "cold") {
+		const paths = BUILD_OUTPUTS.map((name) => quoteForHyperfine(nodePath.join(directory, name)));
+		return ["--prepare", `rm -rf ${paths.join(" ")}`];
+	}
+
+	if (scenario === "edit" && editPrepare !== undefined) {
+		return ["--prepare", editPrepare];
+	}
+
+	return [];
+}
+
+async function writeRbxtsRsTsconfigAsync(directory: string): Promise<string> {
+	const path = nodePath.join(directory, "tsconfig.json");
+	const config = parseTsconfig(await readFile(path, "utf8"));
+	if (config instanceof type.errors) {
+		throw new TypeError(`Unexpected tsconfig in ${path}: ${config.summary}`);
+	}
+
+	const baseUrl = config.compilerOptions?.baseUrl;
+	// JSON.stringify drops undefined properties, removing them from the file.
+	const compilerOptions = {
+		...config.compilerOptions,
+		baseUrl: undefined,
+		downlevelIteration: undefined,
+		module: "preserve",
+		moduleResolution: "bundler",
+		...(baseUrl === undefined ? undefined : { paths: { "*": [`./${baseUrl}/*`] } }),
+	};
+
+	const targetPath = nodePath.join(directory, RBXTS_RS_TSCONFIG_NAME);
+	await writeFile(targetPath, `${JSON.stringify({ ...config, compilerOptions }, undefined, "\t")}\n`, "utf8");
+	return targetPath;
+}
+
+async function measureAsync(
 	project: string,
-	{ checkers, out, rbxtsgo, reuse, rivals, runs, scenario, sloptor, warmup }: BenchmarkOptions,
+	scenario: Scenario,
+	{ checkers, out, reuse, runs, tools, warmup }: MeasureOptions,
 ): Promise<HyperfineOutput> {
 	const directory = nodePath.join(compareDirectory, project);
 	const output = nodePath.join(out, `${scenario}-${project}.json`);
 	if (reuse) return readHyperfineOutputAsync(output);
 
-	const prepare =
-		scenario === "cold" ? ["--prepare", `rm -rf ${directory}/out ${directory}/include ${directory}/.rotor`] : [];
+	const editFixture = scenario === "edit" ? await setupEditFixtureAsync(directory) : undefined;
+	const rbxtsRsTsconfig = tools.some((tool) => tool.name === "rbxts-rs")
+		? await writeRbxtsRsTsconfigAsync(directory)
+		: undefined;
+
 	const parameters = [
 		"-N",
 		"--warmup",
 		String(warmup),
 		"--runs",
 		String(runs),
+
+		// A rival that rejects a fixture exits 1 on every run. Keep timing, and
+		// the exit codes land in the export as `failed`.
+		"--ignore-failure=1",
 		"--export-json",
 		output,
-		...prepare,
-		...getToolParameters({ checkers, directory, rbxtsgo, rivals, sloptor }),
+		...getPrepareParameters(scenario, directory, editFixture?.prepareCommand),
+		...tools.flatMap((tool) => ["-n", tool.name, tool.getCommand(directory, checkers)]),
 	];
 
 	await cleanAsync(project);
-	await runAsync("hyperfine", parameters);
-	await cleanAsync(project);
+
+	try {
+		await runAsync("hyperfine", parameters);
+	} finally {
+		if (editFixture !== undefined) {
+			await writeFile(editFixture.targetFile, editFixture.originalContent, "utf8");
+			await rm(editFixture.tempDirectory, { force: true, recursive: true });
+		}
+
+		if (rbxtsRsTsconfig !== undefined) {
+			await rm(rbxtsRsTsconfig, { force: true });
+		}
+
+		await cleanAsync(project);
+	}
 
 	return readHyperfineOutputAsync(output);
 }
 
-const { command, log } = createScriptCommand(
-	"1.2.0",
-	"Benchmarks sloptor against rivals on the fixtures in benchmarks/compare. Needs mise (sloptor, rbxtsgo, hyperfine 2.x) and `pnpm install --ignore-workspace` run once inside each fixture, which installs rbxtsc.",
-);
+async function runScenarioAsync(
+	scenario: Scenario,
+	{ projects, ...options }: ScenarioOptions,
+): Promise<ScenarioReport> {
+	const comparisons = new Array<ProjectComparison>();
+
+	for (const project of projects) {
+		log.start(`${project} · ${scenario}`);
+
+		// oxlint-disable-next-line no-await-in-loop -- benchmarks must run one at a time or they skew each other
+		const output = await measureAsync(project, scenario, options);
+		comparisons.push(getComparison(project, output));
+	}
+
+	// A reused export may hold a different run count than the flag.
+	return {
+		checkers: options.checkers,
+		comparisons,
+		runs: comparisons[0]?.sloptor.runs ?? options.runs,
+		scenario,
+	};
+}
+
+async function writeSummaryAsync({ checkers, file, projects, reports, tools, warmup }: SummaryOptions): Promise<void> {
+	const summary: BenchmarkSummary = {
+		checkers,
+		hyperfine: await runAsync("hyperfine", ["--version"]),
+		machine: getMachineInfo(),
+		projects: await Promise.all(projects.map(async (project) => getProjectSizeAsync(project))),
+		scenarios: reports,
+		tools: tools.map(({ name, version }) => ({ name, version })),
+		warmup,
+	};
+
+	await mkdir(nodePath.dirname(file), { recursive: true });
+	await writeFile(file, `${JSON.stringify(summary, undefined, "\t")}\n`);
+}
 
 command
 	.type("scenario", new EnumType(SCENARIOS))
@@ -179,85 +321,103 @@ command
 	)
 	.option(
 		"--scenarios <scenarios:scenario[]>",
-		"Cold builds wipe all outputs first; incremental rebuilds change nothing.",
+		"Cold builds wipe outputs first; edit mutates one leaf file per run; incremental changes nothing.",
 		{
 			default: [...SCENARIOS],
 		},
 	)
 	.option("--runs <runs:integer>", "Timed runs per command.", { default: 40 })
 	.option("--warmup <warmup:integer>", "Untimed warmup runs per command.", { default: 5 })
-	.option("--checkers <checkers:integer>", "Checker count handed to sloptor and rbxtsgo. rbxtsc has no such flag.", {
-		default: 4,
-	})
+	.option(
+		"--checkers <checkers:integer>",
+		"Checker count handed to sloptor, rbxtsgo, and rbxtsc-rs. rbxtsc has no such flag.",
+		{
+			default: 4,
+		},
+	)
 	.option("--out <directory:string>", "Where the raw hyperfine JSON goes.", {
 		default: nodePath.join(compareDirectory, "results"),
 	})
 	.option("--reuse", "Read the hyperfine JSON already in --out instead of running anything.")
+	.option("--use-mise", "Resolve sloptor through `mise which sloptor` instead of the local release binary.")
+	.option("--sloptor <path:string>", "Explicit path to a sloptor binary (overrides local build and --use-mise).")
+	.option(
+		"--rbxtsc-rs <path:string>",
+		"Explicit path to an rbxtsc-rs binary. Without it, the pinned commit is cloned into ~/.cache/sloptor-benchmark and built.",
+	)
+	.option(
+		"--rbxts-rs <path:string>",
+		"Explicit path to an rbxts-rs binary. Without it, the pinned commit is cloned into ~/.cache/sloptor-benchmark and built.",
+	)
+	.option("--no-build", "Don't build sloptor, rbxtsc-rs, or rbxts-rs. Use whatever binary is already there.")
 	.option("--summary <file:string>", "Also write the documentation site's data to this file.")
-	.action(async ({ against, checkers, out, projects, reuse, runs, scenarios, summary, warmup }) => {
-		try {
-			const [sloptor, rbxtsgo] = await Promise.all([
-				runAsync("mise", ["which", "sloptor"]),
-				runAsync("mise", ["which", "rbxtsgo"]),
-				mkdir(out, { recursive: true }),
-			]);
-			const rivalVersions = await Promise.all(
-				against.map(async (rival) => ({
-					name: rival,
-					version: rival === "rbxtsgo" ? getInstalledVersion(rbxtsgo) : await getRbxtscVersionAsync(projects),
-				})),
-			);
+	.action(
+		async ({
+			against,
+			build,
+			checkers,
+			out,
+			projects,
+			rbxtscRs: rbxtscRsPath,
+			rbxtsRs: rbxtsRsPath,
+			reuse,
+			runs,
+			scenarios,
+			sloptor: sloptorPath,
+			summary,
+			useMise,
+			warmup,
+		}) => {
+			try {
+				const isReuse = reuse === true;
+				const sloptor = await resolveSloptorAsync({
+					build,
+					log,
+					reuse: isReuse,
+					sloptorPath,
+					useMise: useMise === true,
+				});
+				const rivals = await resolveRivalsAsync(against, {
+					build,
+					log,
+					projects,
+					rbxtscRsPath,
+					rbxtsRsPath,
+					reuse: isReuse,
+				});
+				const tools = [sloptor, ...rivals];
 
-			const tools = [{ name: "sloptor", version: getInstalledVersion(sloptor) }, ...rivalVersions];
-			console.log(`${renderTitle(tools)}\n`);
+				await mkdir(out, { recursive: true });
+				console.log(`${renderTitle(tools)}\n`);
 
-			const reports = new Array<ScenarioReport>();
-			for (const scenario of scenarios) {
-				const comparisons = new Array<ProjectComparison>();
-
-				for (const project of projects) {
-					log.start(`${project} · ${scenario}`);
-
-					// oxlint-disable-next-line no-await-in-loop -- benchmarks must run one at a time or they skew each other
-					const output = await runBenchmarkAsync(project, {
+				const reports = new Array<ScenarioReport>();
+				for (const scenario of scenarios) {
+					// oxlint-disable-next-line no-await-in-loop -- scenarios share the machine, so they can't overlap either
+					const report = await runScenarioAsync(scenario, {
 						checkers,
 						out,
-						rbxtsgo,
-						reuse: reuse === true,
-						rivals: against,
+						projects,
+						reuse: isReuse,
 						runs,
-						scenario,
-						sloptor,
+						tools,
 						warmup,
 					});
 
-					comparisons.push(getComparison(project, output));
+					reports.push(report);
+					console.log(`\n${renderScenario(report)}\n`);
 				}
 
-				// A reused export may hold a different run count than the flag.
-				const report = { checkers, comparisons, runs: comparisons[0]?.sloptor.runs ?? runs, scenario };
-				reports.push(report);
-				console.log(`\n${renderScenario(report)}\n`);
-			}
+				console.log(renderSummary(reports));
 
-			console.log(renderSummary(reports));
-
-			if (summary !== undefined) {
-				await writeSummaryAsync(summary, {
-					checkers,
-					hyperfine: await runAsync("hyperfine", ["--version"]),
-					machine: getMachineInfo(),
-					projects: await Promise.all(projects.map(async (project) => getProjectSizeAsync(project))),
-					scenarios: reports,
-					tools,
-					warmup,
-				});
-				log.success(`Wrote ${summary}`);
+				if (summary !== undefined) {
+					await writeSummaryAsync({ checkers, file: summary, projects, reports, tools, warmup });
+					log.success(`Wrote ${summary}`);
+				}
+			} catch (error) {
+				log.fail(error instanceof Error ? error.message : String(error));
+				process.exitCode = 1;
 			}
-		} catch (error) {
-			log.fail(error instanceof Error ? error.message : String(error));
-			process.exitCode = 1;
-		}
-	});
+		},
+	);
 
 await parseScriptArgumentsAsync(command);

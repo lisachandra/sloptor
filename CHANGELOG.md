@@ -24,6 +24,70 @@ All notable changes to sloptor are documented here.
 - These are local candidate changes, not a published release. Runtime payload parity and consumer
   release validation remain separate from compiler fixture coverage.
 
+## [v3.0.0] - 2026-12-07
+
+Watch mode for `sloptor build` and `sloptor check` now sees edits outside the project tree, and two `sloptor build` failures are fixed: a panic in cold incremental builds and a hang after a worker panic.
+
+### 🐞 Fixed
+
+- **sloptor build**: Watch mode for `sloptor build` and `sloptor check` now rebuilds when a source or declaration file the last build read changes outside the project tree, such as in a linked package or symlinked source directory. Previously those edits triggered no rebuild. - by @howmanysmall in [#213](https://github.com/howmanyslop/sloptor/pull/213)
+- **sloptor build**: A cold incremental build with a string module augmentation and an ambient module declaration no longer panics. Previously the deferred manifest requested a type checker the build had already released. - by @howmanysmall in [#212](https://github.com/howmanyslop/sloptor/pull/212)
+- **sloptor build**: A panic during a cache lookup or package walk no longer leaves the other workers blocked forever. Previously the remaining workers waited on the panicked one. - by @howmanysmall in [#220](https://github.com/howmanyslop/sloptor/pull/220)
+
+## [v3.0.0-beta.8] - 2026-12-05
+
+Rojo `$path` validation now rejects only mounts that cover sources sloptor compiles, which breaks one mount shape and accepts several that `rbxtsc` 3.0.0 rejects. Transformer plugin reloads in `sloptor build -w`, warm-build Rojo link checks, and emitted type function bodies are also fixed, and warm no-op builds skip more work.
+
+### ⚠️ Breaking Changes
+
+- **sloptor build**: A Rojo `$path` that covers a TypeScript source outside `rootDirs` now fails with `Change the value of $path from "dir" to "out/dir"`. Previously the build succeeded, and `rbxtsc` 3.0.0 accepts this mount, so point `$path` at the suggested output directory. - by @christopher-buss in [#209](https://github.com/howmanyslop/sloptor/pull/209)
+
+### 🐞 Fixed
+
+- **sloptor build**: `-p -w` and `-b -w` now rebuild and reload when a transformer plugin's entry changes, including linked packages, directory mains, and `exports` targets. Previously editing a linked entry triggered no rebuild, and a relative entry could rebuild while still emitting the old plugin's output. - by @christopher-buss in [#210](https://github.com/howmanyslop/sloptor/pull/210)
+- **sloptor build**: Retargeting a symlinked Rojo `$path` now re-runs mount validation on warm builds, even when no TypeScript input changed. Previously a warm build reused its cached result and missed the retarget. - by @christopher-buss in [#209](https://github.com/howmanyslop/sloptor/pull/209)
+- **emit**: Helper calls inside emitted `type function` bodies are wrapped in parentheses, so `return join(parts)` now emits `return (join(parts))`. Previously Luau 0.748 failed to analyze those bodies. - by @christopher-buss in [#211](https://github.com/howmanyslop/sloptor/pull/211)
+
+### 🔧 Changed
+
+- **sloptor build**: Warm builds with unchanged inputs now return from the `.rotor/cache` snapshot without taking the admission lease or drawing the live progress view, and incremental builds write `manifest-*.bin` mirrors beside it. `-b`, `--watch`, `--verbose`, and `--write-transformed-files` skip the snapshot. - by @howmanysmall in [#205](https://github.com/howmanyslop/sloptor/pull/205)
+- **sloptor build**: Rojo `$path` validation rejects only mounts that cover sources sloptor compiles, so handwritten Luau, `out`, asset, and dependency folders under `rootDir: "."` now build. `rbxtsc` 3.0.0 rejects those mounts, so this diverges from it. - by @christopher-buss in [#209](https://github.com/howmanyslop/sloptor/pull/209)
+
+## [v3.0.0-beta.7] - 2026-11-30
+
+This release speeds up incremental rebuilds that change nothing and `sloptor check`, and changes the default worker counts for output writes and parse threads.
+
+### 🔧 Changed
+
+- **sloptor build**: Incremental rebuilds skip unchanged files and return from a `.rotor/cache` snapshot when nothing changed, and default output writes use 4 workers off Windows, not 8. Solution builds, Flamework, and transformer plugins skip the snapshot, and parse threads cap at 4 on macOS and 8 elsewhere. - by @howmanysmall in [#200](https://github.com/howmanyslop/sloptor/pull/200) and [#202](https://github.com/howmanyslop/sloptor/pull/202)
+- **sloptor check**: Semantic diagnostics run in parallel across type checkers that are built on first use, so `--checkers 4` no longer checks files one at a time. Diagnostics match `--checkers 1`, and the roblox-api fixture went from 79.7 ms to 38.9 ms with 4 checkers. - by @howmanysmall in [#199](https://github.com/howmanyslop/sloptor/pull/199) and [#202](https://github.com/howmanyslop/sloptor/pull/202)
+
+## [v3.0.0-beta.5] - 2026-11-19
+
+The CLI moves to a new parser, so usage errors now exit 2 and the help and completion scripts change. Two build fixes ship alongside, and building from source now needs Rust 1.100.0 (was 1.99.1).
+
+### ⚠️ Breaking Changes
+
+- **sloptor build**: Usage errors from any command now exit 2 instead of 1, including a bare `sloptor`. Scripts that match exit code 1 for usage errors must match 2. - by @howmanysmall in [#192](https://github.com/howmanyslop/sloptor/pull/192)
+- **sloptor build**: Boolean flags accept only lowercase `true` or `false` after `=`, so `--luau=1` and `--luau=TRUE` now exit 2. Write `--luau=true` instead; `--luau=1` was read as a boolean before. - by @howmanysmall in [#192](https://github.com/howmanyslop/sloptor/pull/192)
+
+### 🚀 Added
+
+- **sloptor completion**: `--install` writes the script where the shell looks for it, as in `sloptor completion zsh --install`, and `nu` is now a supported shell. Previously there was no install step and no `nu` script. - by @howmanysmall in [#192](https://github.com/howmanyslop/sloptor/pull/192)
+
+### 🐞 Fixed
+
+- **sloptor build**: Cold-cache builds of several projects no longer fail while extracting the sidecar, and `--watch` rebuilds no longer read freed declarations. Previously extraction failed with `ENOENT` or `directory not empty`, and a later project could read freed memory. - by @howmanysmall in [#195](https://github.com/howmanyslop/sloptor/pull/195) and [#196](https://github.com/howmanyslop/sloptor/pull/196)
+
+### 🔧 Changed
+
+- **sloptor build**: Help pages open with a version banner, and `--help` adds the examples to the `-h` page. Usage errors now print usage's `error:` layout with the command's `Usage:` line, where clap printed its own. - by @howmanysmall in [#192](https://github.com/howmanyslop/sloptor/pull/192)
+- **sloptor completion**: Installed scripts ask sloptor for candidates on every Tab instead of listing commands and flags, so regenerate any script an older sloptor wrote with `sloptor completion <shell>`. Previously the static script went stale after an upgrade. - by @howmanysmall in [#192](https://github.com/howmanyslop/sloptor/pull/192)
+
+### 🗑️ Removed
+
+- **sloptor build**: `--cpuprofile`, `--trace-out`, `--blockprofile`, `--mutexprofile` and `--heapprofile` are gone, so remove them from scripts. Previously they were accepted, then the build failed before compiling. - by @howmanysmall in [#192](https://github.com/howmanyslop/sloptor/pull/192)
+
 ## [v3.0.0-beta.4] - 2026-11-07
 
 This release changes the Luau emitted for `new Array(n)` when `optimizedArrayAppends` is on, and fixes slow builds with `luauTypes`. Projects that leave `optimizedArrayAppends` unset see no change.
@@ -410,6 +474,10 @@ No release notes. See the [tag](https://github.com/howmanyslop/sloptor/releases/
 
 No release notes. See the [tag](https://github.com/howmanyslop/sloptor/releases/tag/v2.2.1-fork.4).
 
+[v3.0.0]: https://github.com/howmanyslop/sloptor/compare/v3.0.0-beta.8...v3.0.0
+[v3.0.0-beta.8]: https://github.com/howmanyslop/sloptor/compare/v3.0.0-beta.7...v3.0.0-beta.8
+[v3.0.0-beta.7]: https://github.com/howmanyslop/sloptor/compare/v3.0.0-beta.5...v3.0.0-beta.7
+[v3.0.0-beta.5]: https://github.com/howmanyslop/sloptor/compare/v3.0.0-beta.4...v3.0.0-beta.5
 [v3.0.0-beta.4]: https://github.com/howmanyslop/sloptor/compare/v3.0.0-beta.3...v3.0.0-beta.4
 [v3.0.0-beta.3]: https://github.com/howmanyslop/sloptor/compare/v3.0.0-beta.2...v3.0.0-beta.3
 [v3.0.0-beta.2]: https://github.com/howmanyslop/sloptor/compare/v3.0.0-beta.1...v3.0.0-beta.2

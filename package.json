@@ -1,15 +1,25 @@
 {
 	"name": "@rotor-rbx/rotor",
-	"version": "3.0.0-beta.4-fork.3",
-	"description": "Native TypeScript-to-Luau compiler for Roblox with a typed JavaScript client.",
+	"version": "3.0.0-beta.4-fork.4",
+	"description": "sloptor: a native roblox-ts (rbxtsc) compiler for Roblox, written in Rust, with Flamework built in.",
 	"keywords": [
 		"compiler",
+		"flamework",
+		"jecs",
 		"luau",
+		"native",
+		"rbxts",
+		"rbxtsc",
 		"roblox",
 		"roblox-ts",
-		"typescript"
+		"rotor",
+		"rust",
+		"sloptor",
+		"transpiler",
+		"typescript",
+		"typescript-go"
 	],
-	"homepage": "https://github.com/howmanyslop/sloptor#readme",
+	"homepage": "https://docs.howmanysmall.com/sloptor/",
 	"bugs": {
 		"url": "https://github.com/howmanyslop/sloptor/issues"
 	},
@@ -54,6 +64,7 @@
 		"jiti": "jiti",
 		"lint": "bash -c 'a=$(bash scripts/get-defaults.sh \"$@\"); node --run isentinel-lint -- $a && node --run biome -- check --no-errors-on-unmatched $a' _",
 		"lint:agent": "bash -c 'a=$(bash scripts/get-defaults.sh \"$@\"); node --run isentinel-lint -- --agents $a && node --run biome -- check --no-errors-on-unmatched --reporter concise $a' _",
+		"mdx-language-server": "mdx-language-server",
 		"oxfmt": "oxfmt",
 		"oxlint": "oxlint",
 		"release": "bumpp",
@@ -69,6 +80,7 @@
 		"@commitlint/config-conventional": "catalog:commitlint",
 		"@commitlint/types": "catalog:commitlint",
 		"@isentinel/eslint-config": "catalog:lint",
+		"@mdx-js/language-server": "catalog:tooling",
 		"@pobammer-ts/small-rules": "catalog:lint",
 		"@rotor-rbx/lint-configurations": "workspace:*",
 		"@total-typescript/ts-reset": "catalog:types",
@@ -101,14 +113,19 @@
 		"vitest": "catalog:test"
 	},
 	"optionalDependencies": {
-		"@rotor-rbx/rotor-darwin-arm64": "3.0.0-beta.4-fork.3",
-		"@rotor-rbx/rotor-linux-arm64": "3.0.0-beta.4-fork.3",
-		"@rotor-rbx/rotor-linux-x64": "3.0.0-beta.4-fork.3",
-		"@rotor-rbx/rotor-win32-x64": "3.0.0-beta.4-fork.3"
+		"@rotor-rbx/rotor-darwin-arm64": "3.0.0-beta.4-fork.4",
+		"@rotor-rbx/rotor-linux-arm64": "3.0.0-beta.4-fork.4",
+		"@rotor-rbx/rotor-linux-x64": "3.0.0-beta.4-fork.4",
+		"@rotor-rbx/rotor-win32-x64": "3.0.0-beta.4-fork.4"
 	},
-	"packageManager": "pnpm@12.16.1",
 	"engines": {
 		"node": "^20.19.0 || >=22.12.0"
+	},
+	"devEngines": {
+		"packageManager": {
+			"name": "pnpm",
+			"version": "12.25.1"
+		}
 	},
 	"publishConfig": {
 		"access": "public",

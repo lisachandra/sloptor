@@ -88,7 +88,8 @@ export default defineConfig({
 					"@fontsource/ibm-plex-mono/500.css",
 					"./src/styles/custom.css",
 				],
-				description: "A native roblox-ts compiler, written in Rust",
+				description:
+					"A native roblox-ts (rbxtsc) compiler for Roblox, written in Rust, with Flamework built in",
 				editLink: {
 					baseUrl: "https://github.com/howmanyslop/sloptor/edit/main/documentation/",
 				},
@@ -125,6 +126,7 @@ export default defineConfig({
 						label: "Start",
 					},
 					{ items: [{ autogenerate: { directory: "commands" } }], label: "Commands" },
+					{ items: [{ autogenerate: { directory: "migrations" } }], label: "Migration guides" },
 					{
 						items: [
 							{ label: "rotor.toml", slug: "configuration/rotor-toml" },

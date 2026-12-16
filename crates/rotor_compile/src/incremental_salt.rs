@@ -19,12 +19,12 @@ use crate::incremental_flamework::{
 };
 use crate::incremental_paths::{incremental_path_encoder, relative_incremental_path};
 use crate::incremental_plugin_salt::transformer_plugin_fingerprints;
-use crate::luau_types::effective_luau_types;
+use crate::luau_types::effective_luau_types_cached;
 use crate::macro_inputs::macro_input_values;
-use crate::native_types::effective_native_types;
+use crate::native_types::effective_native_types_cached;
 use crate::package_layout::hex_sha256;
 use crate::project::{
-	ProjectOptions, create_project_reference_path_map, resolve_include_path, resolve_rojo_config_path,
+	ProjectOptions, create_project_reference_path_map, resolve_include_path, resolve_rojo_config_path_cached,
 };
 
 /// `outputManifestPath`: where a project without a build info path keeps its manifest.
@@ -67,7 +67,7 @@ pub(crate) fn incremental_salt_with_flamework(
 		.iter()
 		.map(|(source, output)| (encode_path(source), relative_path(output)))
 		.collect();
-	let (rojo_config_path, _) = resolve_rojo_config_path(dir, &opts.rojo_config_path)?;
+	let (rojo_config_path, _) = resolve_rojo_config_path_cached(dir, opts)?;
 	let include_path = resolve_include_path(dir, &opts.include_path)?;
 	let flamework_salt =
 		flamework_incremental_salt(portable_flamework_incremental_inputs(flamework_inputs, &encode_path).as_ref())?;
@@ -76,8 +76,7 @@ pub(crate) fn incremental_salt_with_flamework(
 	let package_layout = opts
 		.package_layout
 		.as_ref()
-		.map(|layout| layout.fingerprint(dir))
-		.unwrap_or_default();
+		.map_or_default(|layout| layout.fingerprint(dir));
 	let plugins = transformer_plugin_fingerprints(dir, &options.config_file_path)?;
 	let macro_inputs = macro_input_values(dir, program);
 
@@ -123,15 +122,10 @@ pub(crate) fn incremental_salt_with_flamework(
 		.bool("declaration", options.declaration.is_true())
 		.bool("emitDeclarationOnly", opts.emit_declaration_only)
 		.bool("optimizedArrayAppends", opts.optimized_array_appends);
-	if effective_native_types(dir, &options.config_file_path, opts.native_types) {
+	if effective_native_types_cached(dir, &options.config_file_path, opts) {
 		payload = payload.bool("nativeTypes", true);
 	}
-	if effective_luau_types(
-		dir,
-		&options.config_file_path,
-		opts.solution_argv.as_ref(),
-		opts.luau_types,
-	) {
+	if effective_luau_types_cached(dir, &options.config_file_path, opts) {
 		payload = payload.bool("luauTypes", true);
 	}
 	payload = payload

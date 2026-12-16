@@ -60,8 +60,7 @@ fn string_list(value: &Value, field: &str) -> Vec<String> {
 	value
 		.get(field)
 		.and_then(Value::as_array)
-		.map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-		.unwrap_or_default()
+		.map_or_default(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 fn forkparity_dir() -> std::path::PathBuf {
@@ -126,8 +125,7 @@ impl ProjectFixture {
 		self.transcript
 			.get("invocations")
 			.and_then(Value::as_array)
-			.map(|items| items.iter().map(|item| string_list(item, "arguments")).collect())
-			.unwrap_or_default()
+			.map_or_default(|items| items.iter().map(|item| string_list(item, "arguments")).collect())
 	}
 
 	/// `matrixProjectArgs`: `--build` when the fork was run with it or the project has references.
@@ -442,7 +440,7 @@ fn stage(dir: &Path, files: &BTreeMap<String, Vec<u8>>) {
 	let node_modules = repo_root().join("testdata/transformers/project/node_modules");
 	assert!(
 		node_modules.join("typescript/package.json").is_file(),
-		"install testdata/transformers/project's dependencies (bun install --no-save) first"
+		"install testdata/transformers/project's dependencies (mise run testdata:install) first"
 	);
 	let mut project_dirs = BTreeSet::from([dir.to_path_buf()]);
 	for (path, contents) in files {

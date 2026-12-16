@@ -209,10 +209,7 @@ fn prepend_header_cases() {
 		let list = s.ast.new_list();
 		push_return_nil(s, list);
 		prepend_header(s, list);
-		assert_eq!(
-			render_list(s, list),
-			"-- Compiled with sloptor v3.0.0-beta.4-fork.3\nreturn nil\n"
-		);
+		assert_eq!(render_list(s, list), "-- Compiled with sloptor v3.0.0-beta.4-fork.4\nreturn nil\n");
 	});
 
 	// directive comments hoist above the header
@@ -224,7 +221,7 @@ fn prepend_header_cases() {
 		prepend_header(s, list);
 		assert_eq!(
 			render_list(s, list),
-			"--!strict\n-- Compiled with sloptor v3.0.0-beta.4-fork.3\n-- regular comment\nreturn nil\n"
+			"--!strict\n-- Compiled with sloptor v3.0.0-beta.4-fork.4\n-- regular comment\nreturn nil\n"
 		);
 	});
 
@@ -238,7 +235,7 @@ fn prepend_header_cases() {
 		prepend_header(s, list);
 		assert_eq!(
 			render_list(s, list),
-			"--!strict\n-- Compiled with sloptor v3.0.0-beta.4-fork.3\nlocal TS = _G[script]\nreturn nil\n"
+			"--!strict\n-- Compiled with sloptor v3.0.0-beta.4-fork.4\nlocal TS = _G[script]\nreturn nil\n"
 		);
 	});
 
@@ -251,7 +248,7 @@ fn prepend_header_cases() {
 		prepend_header(s, list);
 		assert_eq!(
 			render_list(s, list),
-			"-- Compiled with sloptor v3.0.0-beta.4-fork.3\n-- leading\n--!native\nreturn nil\n"
+			"-- Compiled with sloptor v3.0.0-beta.4-fork.4\n-- leading\n--!native\nreturn nil\n"
 		);
 	});
 }

@@ -276,10 +276,8 @@ pub(crate) fn apply_transformer_sidecar_with_plugins_and_host(
 	let mut source_traces = DiagnosticTraces::default();
 	let mut canonical_sources: Option<HashMap<String, P<SourceFile>>> = None;
 	let mut transformed_files = response.transformed;
-	let rebases: HashMap<String, Arc<TransformerRebase>> = state
-		.as_ref()
-		.map(|state| lock(state).rebases.clone())
-		.unwrap_or_default();
+	let rebases: HashMap<String, Arc<TransformerRebase>> =
+		state.as_ref().map_or_default(|state| lock(state).rebases.clone());
 	for file in &mut transformed_files {
 		if file.trace_map.is_empty() {
 			continue;
@@ -531,14 +529,20 @@ impl SidecarBuildState {
 	}
 }
 
-fn slots() -> &'static Mutex<HashMap<String, Arc<SidecarSlot>>> {
-	static SLOTS: OnceLock<Mutex<HashMap<String, Arc<SidecarSlot>>>> = OnceLock::new();
+type SidecarSlots = HashMap<(String, usize), Arc<SidecarSlot>>;
+
+fn slots() -> &'static Mutex<SidecarSlots> {
+	static SLOTS: OnceLock<Mutex<SidecarSlots>> = OnceLock::new();
 	SLOTS.get_or_init(Mutex::default)
 }
 
-/// `sidecarSlotFor`
-pub(crate) fn sidecar_slot_for(key: &str) -> Arc<SidecarSlot> {
-	Arc::clone(lock(slots()).entry(key.to_owned()).or_default())
+/// `sidecarSlotFor`: the project's unsharded worker, also used as shard zero.
+pub(crate) fn sidecar_slot_for(project: &str) -> Arc<SidecarSlot> {
+	sidecar_shard_slot_for(project, 0)
+}
+
+pub(crate) fn sidecar_shard_slot_for(project: &str, shard: usize) -> Arc<SidecarSlot> {
+	Arc::clone(lock(slots()).entry((project.to_owned(), shard)).or_default())
 }
 
 /// `sidecarSlotCount`
@@ -883,8 +887,7 @@ impl SidecarSession {
 		let tail = self
 			.process
 			.as_ref()
-			.map(|process| process.stderr.to_string())
-			.unwrap_or_default();
+			.map_or_default(|process| process.stderr.to_string());
 		if tail.is_empty() {
 			return error.clone();
 		}
@@ -947,7 +950,8 @@ impl SidecarSession {
 				None if errors.is_empty() => {
 					let _ = child.kill();
 					if let Ok(status) = child.wait()
-						&& !expected_kill && !status.success()
+						&& !expected_kill
+						&& !status.success()
 					{
 						errors.push(exit_status_text(status));
 					}
@@ -985,6 +989,13 @@ impl SidecarSession {
 		overlays: &BTreeMap<String, String>,
 		skip_disk_scan: bool,
 	) -> (Result<Vec<TransformerChangedFile>, Error>, SidecarCallStats) {
+		type EntryResult = (
+			usize,
+			String,
+			Option<SidecarFileStamp>,
+			Option<Result<TransformerChangedFile, Error>>,
+			i64,
+		);
 		let mut io_stats = SidecarCallStats::default();
 		// An empty stamp map still means no round trip yet. Reverting a dropped overlay stamps the
 		// file it hands back, so a second round trip always has stamps.
@@ -1014,7 +1025,8 @@ impl SidecarSession {
 		}
 		// A build without overlays skips keying every file for a lookup that cannot hit.
 		let overlay_aware = !overlaid.is_empty();
-		for file_name in file_names {
+		let mut candidates: Vec<(usize, String)> = Vec::with_capacity(file_names.len());
+		for (index, file_name) in file_names.iter().enumerate() {
 			let path = gopath::from_slash(file_name).into_owned();
 			if overlay_aware {
 				let key = normalize_overlay_path(&path, case_sensitive);
@@ -1025,28 +1037,54 @@ impl SidecarSession {
 					continue;
 				}
 			}
-			io_stats.stats += 1;
-			let Ok(metadata) = std::fs::metadata(&path) else {
-				continue;
-			};
-			let stamp = SidecarFileStamp::of(&metadata);
-			if !fresh && self.stamps.get(&path) != Some(&stamp) {
-				io_stats.reads += 1;
-				match std::fs::read(&path) {
-					Ok(text) => changed.push(TransformerChangedFile {
-						file_name: path.clone(),
-						text: String::from_utf8_lossy(&text).into_owned(),
-						rebase: None,
-					}),
-					Err(error) => {
-						return (
-							Err(Error::message(rotor_support::gostr::path_error("open", &path, &error))),
-							io_stats,
-						);
+			candidates.push((index, path));
+		}
+		if !candidates.is_empty() {
+			io_stats.stats += count(candidates.len());
+			let stamps = &self.stamps;
+			let chunks = crate::parallelwrite::parallel_fold_with_cutoff(
+				crate::parallelwrite::write_workers(),
+				crate::parallelwrite::WRITE_SYNC_CUTOFF,
+				&candidates,
+				|acc: &mut Vec<EntryResult>, (index, path)| {
+					let Ok(metadata) = std::fs::metadata(path) else {
+						return Ok(());
+					};
+					let stamp = SidecarFileStamp::of(&metadata);
+					let (file_result, did_read) = if !fresh && stamps.get(path) != Some(&stamp) {
+						let res = match std::fs::read(path) {
+							Ok(text) => Ok(TransformerChangedFile {
+								file_name: path.clone(),
+								text: String::from_utf8_lossy(&text).into_owned(),
+								rebase: None,
+							}),
+							Err(error) => Err(Error::message(rotor_support::gostr::path_error("open", path, &error))),
+						};
+						(Some(res), 1)
+					} else {
+						(None, 0)
+					};
+					acc.push((*index, path.clone(), Some(stamp), file_result, did_read));
+					Ok(())
+				},
+			)
+			.unwrap_or_default();
+			let mut flat: Vec<EntryResult> = chunks.into_iter().flatten().collect();
+			if !fresh {
+				flat.sort_by_key(|(index, _, _, _, _)| *index);
+			}
+			for (_, path, stamp, file_result, did_read) in flat {
+				io_stats.reads += did_read;
+				if let Some(res) = file_result {
+					match res {
+						Ok(file) => changed.push(file),
+						Err(error) => return (Err(error), io_stats),
 					}
 				}
+				if let Some(stamp) = stamp {
+					self.stamps.insert(path, stamp);
+				}
 			}
-			self.stamps.insert(path, stamp);
 		}
 		io_stats.changed_files = count(changed.len());
 		(Ok(changed), io_stats)
@@ -1280,11 +1318,8 @@ pub(crate) fn run_transformer_sidecar_shard(
 	let config_path = &call.config_path;
 	let plugins = call.plugins.as_deref();
 	let round_trip_stage = transformer_round_trip_stage_name(config_path, plugins);
-	let (sidecar_dir_path, sidecar_config_path, mut key) = canonical_transformer_request_paths(&call.dir, config_path);
-	if shard > 0 {
-		key = format!("{key}#{shard}");
-	}
-	let slot = sidecar_slot_for(&key);
+	let (sidecar_dir_path, sidecar_config_path, key) = canonical_transformer_request_paths(&call.dir, config_path);
+	let slot = sidecar_shard_slot_for(&key, shard);
 	let stop_wait = log_stage(config_path, Stage::SidecarSessionWait);
 	let mut guard = slot.acquire();
 	stats.wait = stop_wait();
@@ -1335,7 +1370,8 @@ pub(crate) fn run_transformer_sidecar_shard(
 				}
 			};
 		if attempt == 0
-			&& fresh && crate::sidecar_parallel::parallel_request_supported(call, &request)
+			&& fresh
+			&& crate::sidecar_parallel::parallel_request_supported(call, &request)
 			&& let Some(build) = &call.parallel_build
 			&& build.try_split()
 		{
@@ -1636,10 +1672,25 @@ fn plugin_transform(plugin: &str) -> Option<String> {
 	(!transform.is_empty()).then(|| transform.to_owned())
 }
 
+/// Discards one project's warm workers so the next build loads edited transformer modules.
+pub fn restart_project_sidecar(config_path: &str) {
+	let (_, _, project_key) = canonical_transformer_request_paths(&gopath::dir(config_path), config_path);
+	let project_slots: Vec<_> = lock(slots())
+		.iter()
+		.filter(|((key, _), _)| *key == project_key)
+		.map(|(_, slot)| Arc::clone(slot))
+		.collect();
+	close_sidecar_slots(project_slots);
+}
+
 /// `closeSidecarSessions`: closes every worker; the process is exiting or a test is done.
 pub fn close_sidecar_sessions() {
-	let taken: Vec<Arc<SidecarSlot>> = std::mem::take(&mut *lock(slots())).into_values().collect();
-	for slot in taken {
+	let taken: Vec<_> = std::mem::take(&mut *lock(slots())).into_values().collect();
+	close_sidecar_slots(taken);
+}
+
+fn close_sidecar_slots(slots: Vec<Arc<SidecarSlot>>) {
+	for slot in slots {
 		let mut guard = slot.acquire();
 		if let Some(mut session) = guard.session.take() {
 			session.close();
@@ -1680,20 +1731,33 @@ pub(crate) fn merge_sidecar_overlays(
 			return (merged, 0);
 		}
 	}
+	let candidates: Vec<P<SourceFile>> = compile_files
+		.iter()
+		.copied()
+		.filter(|file| !has_overlay(&merged, &normalized, file.file_name()))
+		.collect();
+	let chunks = crate::parallelwrite::parallel_fold_with_cutoff(
+		crate::parallelwrite::write_workers(),
+		crate::parallelwrite::WRITE_SYNC_CUTOFF,
+		&candidates,
+		|acc: &mut (i64, Vec<(String, String)>), &file| {
+			acc.0 += 1;
+			let Ok(on_disk) = std::fs::read(file.file_name()) else {
+				return Ok(());
+			};
+			if file.text().as_bytes() != on_disk.as_slice() {
+				acc.1.push((file.file_name().to_owned(), file.text().to_owned()));
+			}
+			Ok(())
+		},
+	)
+	.unwrap_or_default();
 	let mut reads = 0;
-	for file in compile_files {
-		if has_overlay(&merged, &normalized, file.file_name()) {
-			continue;
+	for (chunk_reads, diffs) in chunks {
+		reads += chunk_reads;
+		for (name, text) in diffs {
+			merged.insert(name, text);
 		}
-		let on_disk = std::fs::read(file.file_name());
-		reads += 1;
-		let Ok(on_disk) = on_disk else {
-			continue;
-		};
-		if file.text().as_bytes() == on_disk.as_slice() {
-			continue;
-		}
-		merged.insert(file.file_name().to_owned(), file.text().to_owned());
 	}
 	(merged, reads)
 }
@@ -1942,8 +2006,7 @@ pub(crate) fn sidecar_plugin_names(plugins: Option<&[String]>, config_path: &str
 		return plugins.iter().filter_map(|plugin| plugin_transform(plugin)).collect();
 	}
 	crate::transformer_order::effective_transformer_plugins(config_path)
-		.map(|plugins| plugins.into_iter().map(|plugin| plugin.transform).collect())
-		.unwrap_or_default()
+		.map_or_default(|plugins| plugins.into_iter().map(|plugin| plugin.transform).collect())
 }
 
 /// `formatSidecarDiagnostic`

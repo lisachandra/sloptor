@@ -126,8 +126,16 @@ pub fn enable_lazy_dts() {
     LAZY_DTS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// rotor: controls whether `force_shared_lists` eagerly forces every global library declaration's lazy lists.
+pub fn set_force_global_libs(on: bool) {
+    // Relaxed: set before program creation / checking.
+    FORCE_GLOBAL_LIBS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 // Relaxed (stores and loads): set by the CLI before the program is created.
 static LAZY_DTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Relaxed (stores and loads): set before creating checkers.
+static FORCE_GLOBAL_LIBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Before the checkers of a multi-checker pass are created: parses and binds, in parallel on the worker pool,
 /// the lazy member lists that every checker asks for at the start, so that the checkers do not wait for one
@@ -153,7 +161,9 @@ pub(crate) fn force_shared_lists(program: &crate::program::Program) {
         return;
     }
     let mut lists: Vec<P<tsrs_ast::lazylist::LazyNodeList>> = Vec::new();
-    if std::env::var_os("TSRS_LAZY_DTS_SHARED").is_none_or(|v| v != "0") {
+    if FORCE_GLOBAL_LIBS.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var_os("TSRS_LAZY_DTS_SHARED").is_none_or(|v| v != "0")
+    {
         lists.extend(global_library_files(program).into_iter().flat_map(|file| {
             file.lazy_lists
                 .get()
@@ -702,8 +712,7 @@ pub fn stats_report() -> Option<String> {
     // Relaxed (all loads): read on the main thread after the pass's threads joined.
     let load = |c: &AtomicUsize| c.load(Ordering::Relaxed);
     let reserve = tsrs_core::ptr::reserve_stats()
-        .map(|(_, high)| format!("; arena address space used {:.1} MB", mb(high)))
-        .unwrap_or_default();
+        .map_or_default(|(_, high)| format!("; arena address space used {:.1} MB", mb(high)));
     Some(format!(
         "tsrs: leaf files: {} of {} checked files ({} more not predicted, {:.1}% of the leaves' nodes), {:.1} MB of the {:.1} MB used by {} file regions ({:.1} MB reserved); freed {} ({:.1} MB reserved){reserve}\n",
         load(&LEAVES),

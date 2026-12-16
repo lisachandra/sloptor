@@ -9,13 +9,11 @@ exclude = ["editors/zed", "third_party/tsrs"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
-clap = { version = "4.6.7", features = ["derive", "wrap_help"] }
-clap_complete = "4.6.11"
 ctrlc = { version = "3.5.2", features = ["termination"] }
 dunce = "1.0.5"
 getrandom = "0.4"
@@ -25,7 +23,7 @@ libc = "0.2.191"
 libmimalloc-sys2 = { version = "0.1.64", default-features = false, features = ["extended"] }
 mimalloc-safe = { version = "0.1.67", features = ["no_thp", "v3"] }
 miniz_oxide = "0.9"
-notify = { version = "8.2.0", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "8.2.2", default-features = false, features = ["macos_fsevent"] }
 rayon = "1"
 regex = "1.13.1"
 rotor_compile = { path = "crates/rotor_compile" }
@@ -38,6 +36,7 @@ rotor_rojo = { path = "crates/rotor_rojo" }
 rotor_support = { path = "crates/rotor_support" }
 rotor_transformer = { path = "crates/rotor_transformer" }
 rotor_tsrs = { path = "crates/rotor_tsrs" }
+rustc-hash = "2.1"
 rustix = { version = "1.1.5", default-features = false, features = ["fs", "std"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
@@ -58,6 +57,8 @@ tsrs_scanner = { path = "third_party/tsrs/crates/tsrs_scanner" }
 tsrs_sourcemap = { path = "third_party/tsrs/crates/tsrs_sourcemap" }
 tsrs_tsoptions = { path = "third_party/tsrs/crates/tsrs_tsoptions" }
 tsrs_vfs = { path = "third_party/tsrs/crates/tsrs_vfs" }
+usage-parser = { package = "usage-lib", version = "7.3", default-features = false }
+usage-rs = { version = "7.3", features = ["completions"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [workspace.lints.clippy]
