@@ -3,6 +3,7 @@
 
 use crate::access::validate_not_any_type;
 use crate::call::convert_to_indexable_expression;
+use crate::constantgroups;
 use crate::dispatch::transform_expression;
 use crate::ensureorder::ensure_transform_order;
 use crate::prelude::*;
@@ -23,7 +24,21 @@ pub fn transform_new_expression(state: &mut State<'_>, node: P<Node>) -> NodeId 
 
 	let transformed = transform_expression(state, callee);
 	let expression = convert_to_indexable_expression(&mut state.ast, transformed);
-	let args = ensure_transform_order(state, nodes(new_expression.arguments()));
+	let argument_nodes = nodes(new_expression.arguments());
+	let mut args = ensure_transform_order(state, argument_nodes);
+	if argument_nodes.is_empty() && constantgroups::is_constant_constructor(state, callee) {
+		if let Some(binding) = constantgroups::constant_group_binding(node) {
+			let project_path = constantgroups::project_path_for_state(state);
+			let file = constantgroups::relative_file_path(&project_path, state.source_file.file_name());
+			let id = constantgroups::derive_id(&file, &binding);
+			args.insert(0, state.ast.str(id));
+		} else {
+			state.ice(format!(
+				"transformer: `new Constant()` in {} must initialize a named variable",
+				state.source_file.file_name()
+			));
+		}
+	}
 	let access = state.ast.property_access(expression, "new");
 	let args = state.ast.list_from(args);
 	state.ast.call(access, args)

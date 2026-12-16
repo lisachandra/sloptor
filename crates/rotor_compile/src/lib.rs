@@ -12,6 +12,7 @@ pub mod census;
 pub mod census_solution;
 pub mod compile;
 pub mod compiler_options;
+pub mod constant_registry;
 pub mod copyfilesgate;
 pub mod crossproject;
 pub mod declaration_prefetch;

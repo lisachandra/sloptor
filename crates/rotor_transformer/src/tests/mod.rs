@@ -13,6 +13,7 @@ use crate::state::{MultiState, StateOptions};
 mod bitwise;
 mod call;
 mod conditional;
+mod constantgroups;
 mod delete;
 mod diagnostics;
 mod identifier;

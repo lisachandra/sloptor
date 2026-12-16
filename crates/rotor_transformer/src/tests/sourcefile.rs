@@ -42,7 +42,7 @@ fn mangled_export_forms_share_runtime_keys() {
 		project_path: root_text.clone(),
 		pkg_rojo_resolvers: Vec::new(),
 		node_modules_path_mapping: crate::nodemodulespath::NodeModulesPathMapping::default(),
-		project_reference_paths: std::collections::HashMap::new(),
+		project_reference_paths: Default::default(),
 		node_modules_path: format!("{root_text}/node_modules"),
 		runtime_roots: Vec::new(),
 		type_roots: Vec::new(),

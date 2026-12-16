@@ -13,6 +13,7 @@ rotor_rojo.workspace = true
 rotor_support.workspace = true
 rotor_tsrs.workspace = true
 rustc-hash.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 rotor_compile.workspace = true

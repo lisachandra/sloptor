@@ -12,6 +12,7 @@ mod binary;
 mod bitwise;
 mod call;
 mod conditional;
+mod constantgroups;
 mod delete;
 pub mod diagnostics;
 mod diagservice;
@@ -58,6 +59,7 @@ mod extras;
 mod luau_types;
 pub mod macros;
 
+pub use constantgroups::{ConstantGroup, collect_from_source_file, collect_from_source_files, derive_id};
 pub use diagnostics::Diagnostic;
 pub use diagservice::DiagService;
 pub use exports::{ExportShape, choose_export_shape};

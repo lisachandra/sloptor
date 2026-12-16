@@ -10,6 +10,7 @@ mod census;
 mod census_solution;
 mod comment_directives;
 mod compile;
+mod constant_registry;
 mod copyfilesgate;
 mod declaration_emit;
 mod declaration_union_order;

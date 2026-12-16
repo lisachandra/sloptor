@@ -903,6 +903,7 @@ dependencies = [
  "rotor_support",
  "rotor_tsrs",
  "rustc-hash",
+ "sha2",
  "tempfile",
 ]
 

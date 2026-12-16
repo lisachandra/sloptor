@@ -1,5 +1,16 @@
 All notable changes to sloptor are documented here.
 
+## v3.0.0-beta.4-fork.4 - Unreleased
+
+### Added
+
+- Constant groups constructed with `@lisachandra/constant` `new Constant()` now receive an opaque
+  persisted key derived at emit time from the project-relative source path and binding. Authored
+  string keys remain supported as a rename escape hatch.
+- Builds complete emitted `constants.json` registries with empty entries for compiled derived groups
+  (including groups from referenced source projects) without modifying authored registries, and
+  write a deterministic `rbxts.constants.json` receipt.
+
 ## v3.0.0-beta.4-fork.2 - Unreleased
 
 ### Added

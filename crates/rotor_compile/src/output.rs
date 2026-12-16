@@ -675,6 +675,16 @@ fn build_after_copy(
 		};
 
 	join_copy()?;
+	if opts.census.is_none() {
+		crate::constant_registry::complete_constant_registries(
+			dir,
+			path_translator,
+			root_dirs,
+			source_files,
+			original_program,
+		)
+		.map_err(BuildFailure::from)?;
+	}
 	let prefetched = pipeline_opts
 		.declaration_prefetch
 		.as_ref()
