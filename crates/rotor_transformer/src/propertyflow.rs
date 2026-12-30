@@ -1422,13 +1422,22 @@ impl<'c> Flow<'c> {
 		} else if self.descends_into_members(source) && self.descends_into_members(target) {
 			let properties = self.checker.get_properties_of_type(source).to_vec();
 			for property in properties {
-				let Some(other) = self.checker.get_property_of_type(target, property.name()) else {
-					continue;
-				};
-				let left = self.checker.get_type_of_symbol(property);
-				let right = self.checker.get_type_of_symbol(other);
-				self.add_edge_at(left, right, site, depth + 1);
-				self.add_edge_at(right, left, site, depth + 1);
+				match self.checker.get_property_of_type(target, property.name()) {
+					Some(other) => {
+						let left = self.checker.get_type_of_symbol(property);
+						let right = self.checker.get_type_of_symbol(other);
+						self.add_edge_at(left, right, site, depth + 1);
+						self.add_edge_at(right, left, site, depth + 1);
+					}
+					None => self.keyed_member(property, target, site, depth),
+				}
+			}
+
+			let properties = self.checker.get_properties_of_type(target).to_vec();
+			for property in properties {
+				if self.checker.get_property_of_type(source, property.name()).is_none() {
+					self.keyed_member(property, source, site, depth);
+				}
 			}
 		}
 
@@ -1449,6 +1458,23 @@ impl<'c> Flow<'c> {
 			let expected = self.checker.get_return_type_of_signature(target_signature);
 			self.add_edge_at(produced, expected, site, depth + 1);
 		}
+	}
+
+	/// A member meeting a shape that names it only through a string index signature: whoever holds
+	/// the other side reads or wrote it by key, so the member's spelling is that key.
+	fn keyed_member(&mut self, property: P<Symbol>, other: P<Type>, site: &str, depth: u32) {
+		let string = self.checker.get_string_type();
+		let Some(value) = self.checker.get_index_type_of_type(other, string) else {
+			return;
+		};
+
+		if self.symbol_is_owned(property) {
+			self.keep(property.name(), KeepReason::DynamicKey, site);
+		}
+
+		let member = self.checker.get_type_of_symbol(property);
+		self.add_edge_at(member, value, site, depth + 1);
+		self.add_edge_at(value, member, site, depth + 1);
 	}
 
 	/// Spreads every seed backwards along the edges and down through the shapes it reaches.

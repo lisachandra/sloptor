@@ -228,6 +228,32 @@ read("volume");
 }
 
 #[test]
+fn a_literal_held_by_an_index_signature_keeps_its_keys() {
+	let source = r#"
+interface Entry { label: string }
+const replacements: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+	first: { oldId: "newId" },
+};
+const entries: { [id: string]: Entry } = { someEntry: { label: "x" } };
+function lookup(version: string, id: string) { return replacements[version]?.[id]; }
+print(lookup("first", "oldId"), entries["someEntry"]?.label);
+"#;
+	analyze(
+		&[("src/main.ts", source)],
+		|_| FlowOptions::default(),
+		|analysis| {
+			// `Readonly<…>` maps its members through `T[P]`, which hides them: a boundary either way.
+			for name in ["first", "oldId"] {
+				assert!(analysis.kept().contains_key(name), "`{name}` should be kept");
+			}
+			assert_kept(analysis, "someEntry", KeepReason::DynamicKey);
+			// The value behind the key is still this build's own shape.
+			assert_renamed(analysis, "label");
+		},
+	);
+}
+
+#[test]
 fn a_string_written_as_a_key_keeps_its_spelling() {
 	let source = r#"
 interface Settings { quoted: number }
