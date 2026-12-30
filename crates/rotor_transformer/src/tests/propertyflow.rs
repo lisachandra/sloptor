@@ -729,6 +729,98 @@ render();
 	);
 }
 
+/// The hooks the game lists, declared the way `@rbxts/react` declares them: functions in an
+/// exported namespace, and a setter that is a type alias.
+const REACT_HOOKS: &str = r#"
+export = React;
+declare namespace React {
+	type SetStateAction<S> = S | ((prevState: S) => S);
+	type Dispatch<A> = (value: A) => void;
+	type DependencyList = readonly any[];
+	type EffectCallback = () => void;
+	interface MutableRefObject<T> { current: T }
+	function useState<S>(initialState: S | (() => S)): [S, Dispatch<SetStateAction<S>>];
+	function useRef<T>(initialValue: T): MutableRefObject<T>;
+	function useCallback<T extends (...args: any[]) => any>(callback: T, deps: DependencyList): T;
+	function useEffect(effect: EffectCallback, deps?: DependencyList): void;
+	function useLayoutEffect(effect: EffectCallback, deps?: DependencyList): void;
+	function useMemo<T>(factory: () => T, deps: DependencyList | undefined): T;
+}
+"#;
+
+const REACT_HOOKS_SOURCE: &str = r#"
+import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from "@rbxts/react";
+interface Draft { title: string; count: number }
+declare function show(text: string): void;
+function edit(start: Draft) {
+	const [draft, setDraft] = useState(start);
+	const latest = useRef(draft);
+	const bump = useCallback(() => setDraft((previous) => ({ ...previous, count: previous.count + 1 })), [draft]);
+	const heading = useMemo(() => ({ caption: draft.title }), [draft]);
+	useEffect(() => show(latest.current.title), [draft.title]);
+	useLayoutEffect(() => show(heading.caption), [heading]);
+	return bump;
+}
+edit({ title: "x", count: 1 });
+"#;
+
+/// Every hook the source calls; the cases drop one to show it keeps.
+const REACT_HOOKS_LISTED: [&str; 7] = [
+	"@rbxts/react#useState",
+	"@rbxts/react#Dispatch",
+	"@rbxts/react#useRef",
+	"@rbxts/react#useCallback",
+	"@rbxts/react#useEffect",
+	"@rbxts/react#useLayoutEffect",
+	"@rbxts/react#useMemo",
+];
+
+fn react_hooks(pass_through: &[&str], test: impl FnOnce(&FlowAnalysis) + Send) {
+	let pass_through: Vec<String> = pass_through.iter().map(|&entry| entry.to_owned()).collect();
+	analyze(
+		&[
+			("node_modules/@rbxts/react/package.json", RENDERER_MANIFEST),
+			("node_modules/@rbxts/react/index.d.ts", REACT_HOOKS),
+			("src/@rbxts/compiler-types/array.d.ts", ARRAYS),
+			("src/main.ts", REACT_HOOKS_SOURCE),
+		],
+		move |_| FlowOptions {
+			pass_through: pass_through.into_iter().collect(),
+			..FlowOptions::default()
+		},
+		test,
+	);
+}
+
+#[test]
+fn state_refs_callbacks_memos_and_effects_hand_values_through_when_listed() {
+	react_hooks(&REACT_HOOKS_LISTED, |analysis| {
+		assert_renamed(analysis, "title");
+		assert_renamed(analysis, "count");
+		assert_renamed(analysis, "caption");
+	});
+}
+
+#[test]
+fn a_setter_whose_alias_is_not_listed_keeps_what_it_is_given() {
+	let listed: Vec<&str> = REACT_HOOKS_LISTED
+		.into_iter()
+		.filter(|&entry| entry != "@rbxts/react#Dispatch")
+		.collect();
+	react_hooks(&listed, |analysis| assert_kept(analysis, "count", KeepReason::Boundary));
+}
+
+#[test]
+fn a_layout_effect_that_is_not_listed_keeps_its_dependencies() {
+	let listed: Vec<&str> = REACT_HOOKS_LISTED
+		.into_iter()
+		.filter(|&entry| entry != "@rbxts/react#useLayoutEffect")
+		.collect();
+	react_hooks(&listed, |analysis| {
+		assert_kept(analysis, "caption", KeepReason::Boundary)
+	});
+}
+
 /// A renderer standing in for `@rbxts/react`, with one intrinsic element.
 const RENDERER: &str = r#"
 export declare function createElement(...args: ReadonlyArray<unknown>): unknown;
