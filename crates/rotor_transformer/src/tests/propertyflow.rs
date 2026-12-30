@@ -21,7 +21,8 @@ declare function pairs<T>(value: T): T;
 declare function keep<T>(value: T): T;
 "#;
 
-/// A project holding `files` (paths relative to the project root), analysed with `options`.
+/// A project holding `files` (paths relative to the project root), analysed with `options`. A
+/// `tsconfig.json` among them replaces the default one.
 ///
 /// `options` receives the project root, so a case can name entries and owned roots absolutely, the
 /// way the compiler receives them.
@@ -48,7 +49,10 @@ fn analyze(
 	},
 	"include": ["src"]
 }"#;
-		std::fs::write(directory.path().join("tsconfig.json"), tsconfig).expect("the tsconfig writes");
+		if !files.iter().any(|(path, _)| path == "tsconfig.json") {
+			std::fs::write(directory.path().join("tsconfig.json"), tsconfig).expect("the tsconfig writes");
+		}
+
 		let mut all = vec![
 			("src/engine.d.ts".to_owned(), ENGINE.to_owned()),
 			("src/@rbxts/compiler-types/lua.d.ts".to_owned(), BUILTIN.to_owned()),
@@ -613,6 +617,222 @@ print(Components.MatchState.blueScore);
 			assert_kept(analysis, "blueScore", KeepReason::Boundary);
 		},
 	);
+}
+
+/// A hooks library: two functions the cases list, and one they do not.
+const HOOKS: &str = r#"
+export declare function useMemo<T>(factory: () => T, deps: ReadonlyArray<unknown>): T;
+export declare function useEffect(effect: () => void, deps?: ReadonlyArray<unknown>): void;
+export declare function remember<T>(value: T): T;
+"#;
+
+const HOOKS_MANIFEST: &str = r#"{ "name": "@scope/hooks", "version": "1.0.0", "types": "index.d.ts" }"#;
+
+const ARRAYS: &str = r#"
+interface Array<T> { length: number; [index: number]: T }
+interface ReadonlyArray<T> { readonly length: number; readonly [index: number]: T }
+"#;
+
+fn hooks_options(_: &str) -> FlowOptions {
+	FlowOptions {
+		pass_through: ["@scope/hooks#useMemo", "@scope/hooks#useEffect"]
+			.into_iter()
+			.map(str::to_owned)
+			.collect(),
+		..FlowOptions::default()
+	}
+}
+
+#[test]
+fn a_listed_library_function_hands_values_through_without_keeping_their_names() {
+	let source = r#"
+import { useMemo, useEffect, remember } from "@scope/hooks";
+interface Model { score: number; label: string }
+interface Other { hidden: number }
+declare function show(text: string): void;
+function render(model: Model) {
+	const view = useMemo(() => ({ total: model.score }), [model]);
+	useEffect(() => { show(model.label); }, [view.total, model]);
+	remember<Other>({ hidden: view.total });
+}
+render({ score: 1, label: "x" });
+"#;
+	analyze(
+		&[
+			("node_modules/@scope/hooks/package.json", HOOKS_MANIFEST),
+			("node_modules/@scope/hooks/index.d.ts", HOOKS),
+			("src/@rbxts/compiler-types/array.d.ts", ARRAYS),
+			("src/main.ts", source),
+		],
+		hooks_options,
+		|analysis| {
+			assert_renamed(analysis, "score");
+			assert_renamed(analysis, "label");
+			assert_renamed(analysis, "total");
+			assert_kept(analysis, "hidden", KeepReason::Boundary);
+		},
+	);
+}
+
+#[test]
+fn an_unlisted_library_function_keeps_what_it_is_given() {
+	let source = r#"
+import { useMemo } from "@scope/hooks";
+interface Model { score: number }
+function render(model: Model) {
+	return useMemo(() => model.score, [model]);
+}
+render({ score: 1 });
+"#;
+	analyze(
+		&[
+			("node_modules/@scope/hooks/package.json", HOOKS_MANIFEST),
+			("node_modules/@scope/hooks/index.d.ts", HOOKS),
+			("src/@rbxts/compiler-types/array.d.ts", ARRAYS),
+			("src/main.ts", source),
+		],
+		|_| FlowOptions::default(),
+		|analysis| assert_kept(analysis, "score", KeepReason::Boundary),
+	);
+}
+
+#[test]
+fn a_listed_function_does_not_hide_what_this_build_hands_it_opaquely() {
+	// The promise covers the library's own slots, not an `any` or `unknown` of this build's.
+	let source = r#"
+import { useMemo } from "@scope/hooks";
+interface Saved { coins: number }
+interface Holder { inner: unknown }
+declare const decoded: any;
+declare function count(value: number): void;
+function render() {
+	const saved = useMemo<Saved>(() => decoded, []);
+	count(saved.coins);
+	const holder = useMemo<Holder>(() => ({ inner: { secret: 1 } }), []);
+	return holder;
+}
+render();
+"#;
+	analyze(
+		&[
+			("node_modules/@scope/hooks/package.json", HOOKS_MANIFEST),
+			("node_modules/@scope/hooks/index.d.ts", HOOKS),
+			("src/@rbxts/compiler-types/array.d.ts", ARRAYS),
+			("src/main.ts", source),
+		],
+		hooks_options,
+		|analysis| {
+			assert_kept(analysis, "coins", KeepReason::Boundary);
+			assert_kept(analysis, "secret", KeepReason::Boundary);
+			assert_renamed(analysis, "inner");
+		},
+	);
+}
+
+/// A renderer standing in for `@rbxts/react`, with one intrinsic element.
+const RENDERER: &str = r#"
+export declare function createElement(...args: ReadonlyArray<unknown>): unknown;
+declare global {
+	namespace JSX {
+		interface Element {}
+		interface IntrinsicElements { frame: { Size?: number; Tint?: number } }
+	}
+}
+"#;
+
+const RENDERER_MANIFEST: &str = r#"{ "name": "@rbxts/react", "version": "1.0.0", "types": "index.d.ts" }"#;
+
+const JSX_TSCONFIG: &str = r#"{
+	"compilerOptions": {
+		"module": "commonjs",
+		"moduleResolution": "Node",
+		"noLib": true,
+		"moduleDetection": "force",
+		"strict": true,
+		"target": "ESNext",
+		"rootDir": "src",
+		"jsx": "react",
+		"jsxFactory": "React.createElement"
+	},
+	"include": ["src"]
+}"#;
+
+fn jsx(source: &str, pass_through: &[&str], test: impl FnOnce(&FlowAnalysis) + Send) {
+	let pass_through: Vec<String> = pass_through.iter().map(|&entry| entry.to_owned()).collect();
+	analyze(
+		&[
+			("tsconfig.json", JSX_TSCONFIG),
+			("node_modules/@rbxts/react/package.json", RENDERER_MANIFEST),
+			("node_modules/@rbxts/react/index.d.ts", RENDERER),
+			("src/@rbxts/compiler-types/array.d.ts", ARRAYS),
+			("src/main.tsx", source),
+		],
+		move |_| FlowOptions {
+			pass_through: pass_through.into_iter().collect(),
+			..FlowOptions::default()
+		},
+		test,
+	);
+}
+
+const BUTTON: &str = r#"
+import * as React from "@rbxts/react";
+interface ButtonProps { caption: string; width: number }
+declare function show(text: string): void;
+function Button(props: ButtonProps) {
+	show(props.caption);
+	return <frame Size={props.width} />;
+}
+export const view = <Button caption="x" width={2} />;
+"#;
+
+#[test]
+fn jsx_on_an_owned_component_hands_its_attributes_to_the_component_when_the_renderer_is_listed() {
+	jsx(BUTTON, &["@rbxts/react#createElement"], |analysis| {
+		assert_renamed(analysis, "caption");
+		assert_renamed(analysis, "width");
+		assert_kept(analysis, "Size", KeepReason::ForeignDeclaration);
+	});
+}
+
+#[test]
+fn jsx_on_an_owned_component_keeps_its_attributes_when_the_renderer_is_not_listed() {
+	jsx(BUTTON, &[], |analysis| {
+		assert_kept(analysis, "caption", KeepReason::Boundary)
+	});
+}
+
+#[test]
+fn props_an_owned_component_spreads_onto_an_intrinsic_element_keep_their_names() {
+	let source = r#"
+import * as React from "@rbxts/react";
+interface PanelProps { Tint?: number; shade: number }
+function Panel(props: PanelProps) {
+	return <frame {...props} />;
+}
+export const view = <Panel shade={1} />;
+"#;
+	jsx(source, &["@rbxts/react#createElement"], |analysis| {
+		assert_kept(analysis, "shade", KeepReason::Boundary);
+	});
+}
+
+#[test]
+fn a_wider_value_spread_onto_an_owned_component_keeps_what_the_component_passes_on() {
+	// The renderer copies every key of the spread, so `accent` reaches the frame too.
+	let source = r#"
+import * as React from "@rbxts/react";
+interface Look { Tint?: number; glow: number }
+interface Theme extends Look { accent: number }
+function Panel(props: Look) {
+	return <frame {...props} />;
+}
+declare const theme: Theme;
+export const view = <Panel {...theme} />;
+"#;
+	jsx(source, &["@rbxts/react#createElement"], |analysis| {
+		assert_kept(analysis, "accent", KeepReason::Boundary);
+	});
 }
 
 #[test]

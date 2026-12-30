@@ -107,6 +107,12 @@ pub struct FlowOptions {
 	pub entries: Vec<String>,
 	/// Spellings that keep their names whatever the analysis concludes.
 	pub keep_names: BTreeSet<String>,
+	/// Library functions that never read the keys of what they are given, as `package#name`, or
+	/// `package#Interface.method` for a method. Their `unknown` slots compare by identity and their
+	/// generic slots hand values back unchanged, so a value passed to one stays this build's.
+	/// Listing `@rbxts/react#createElement` makes JSX on an owned component hand its attributes to
+	/// that component's props.
+	pub pass_through: BTreeSet<String>,
 }
 
 /// The analysis result.
@@ -233,8 +239,11 @@ struct Flow<'c> {
 	into: HashMap<TypeId, Vec<(TypeId, usize)>>,
 	edge_sites: Vec<String>,
 	edge_site_index: HashMap<String, usize>,
-	edge_pairs: HashSet<(TypeId, TypeId)>,
+	edge_pairs: HashSet<(TypeId, TypeId, Option<Holder>)>,
 	registered: HashSet<TypeId>,
+	pass_through: BTreeSet<String>,
+	/// Set while linking a value with a listed library function's slots, to the side it holds.
+	passing: Option<Holder>,
 	seeds: Vec<(P<Type>, Depth, usize)>,
 	seed_info: Vec<(KeepReason, String)>,
 	deciding_files: Vec<String>,
@@ -264,6 +273,8 @@ impl<'c> Flow<'c> {
 			edge_site_index: HashMap::new(),
 			edge_pairs: HashSet::new(),
 			registered: HashSet::new(),
+			pass_through: options.pass_through.clone(),
+			passing: None,
 			seeds: Vec::new(),
 			seed_info: Vec::new(),
 			deciding_files: Vec::new(),
@@ -492,6 +503,40 @@ impl<'c> Flow<'c> {
 
 	fn symbol_is_owned(&self, symbol: P<Symbol>) -> bool {
 		self.location_of_symbol(symbol) == Some(Location::Owned)
+	}
+
+	/// Whether a foreign signature's declaration is on the pass-through list. A nameless one, such
+	/// as the function type behind `type Dispatch<A> = (value: A) => void`, goes by its alias.
+	fn is_pass_through(&self, declaration: P<Node>) -> bool {
+		if self.pass_through.is_empty() {
+			return false;
+		}
+
+		let Some(file) = tsast::get_source_file_of_node(declaration) else {
+			return false;
+		};
+		let path = normalize(file.file_name());
+		let Some(package) = package_of_path(&path) else {
+			return false;
+		};
+
+		let named = |node: P<Node>| {
+			node.name()
+				.filter(|name| name.kind() == Kind::Identifier)
+				.map(|name| name.text().to_owned())
+		};
+		let parent = declaration.parent();
+		let owner =
+			parent.filter(|parent| matches!(parent.kind(), Kind::InterfaceDeclaration | Kind::ClassDeclaration));
+		let name = match (named(declaration), owner) {
+			(Some(name), Some(owner)) => named(owner).map(|owner| format!("{owner}.{name}")),
+			(Some(name), None) => Some(name),
+			(None, _) => parent
+				.filter(|parent| parent.kind() == Kind::TypeAliasDeclaration)
+				.and_then(named),
+		};
+
+		name.is_some_and(|name| self.pass_through.contains(&format!("{package}#{name}")))
 	}
 
 	fn relative(&self, path: &str) -> String {
@@ -897,6 +942,9 @@ impl<'c> Flow<'c> {
 				let result = self.checker.get_type_at_location(node);
 				self.add_edge(declared_return, result, &site);
 			}
+			Location::Foreign if declaration.is_some_and(|declaration| self.is_pass_through(declaration)) => {
+				self.pass_through_call(node, signature, &site);
+			}
 			Location::Foreign => {
 				/*
 				 * Code this build does not compile may read every key of what it is given, and what
@@ -914,6 +962,24 @@ impl<'c> Flow<'c> {
 		}
 	}
 
+	/// A listed function promises not to read what it holds, so its arguments and result link with
+	/// its instantiated slots instead of leaving the build.
+	fn pass_through_call(&mut self, node: P<Node>, signature: P<Signature>, site: &str) {
+		let passing = self.passing.replace(Holder::Target);
+		for (index, &argument) in node.arguments().iter().enumerate() {
+			if let Some(source) = self.argument_type(argument) {
+				let target = self.checker.get_type_at_position(signature, index);
+				self.add_edge(source, target, site);
+			}
+		}
+
+		self.passing = Some(Holder::Source);
+		let returned = self.checker.get_return_type_of_signature(signature);
+		let result = self.checker.get_type_at_location(node);
+		self.add_edge(returned, result, site);
+		self.passing = passing;
+	}
+
 	fn argument_type(&mut self, argument: P<Node>) -> Option<P<Type>> {
 		if argument.kind() == Kind::SpreadElement {
 			let expression = argument.expression()?;
@@ -924,18 +990,69 @@ impl<'c> Flow<'c> {
 		Some(self.checker.get_type_at_location(argument))
 	}
 
-	/// A JSX element hands its attributes to the renderer, which is a library.
+	/// A JSX element hands its attributes to the renderer, which is a library. A listed renderer
+	/// copies them into an owned component's props untouched, so there each attribute is an
+	/// ordinary move into the prop of its name.
 	fn jsx_element(&mut self, node: P<Node>) {
 		let Some(attributes) = node.attributes() else {
 			return;
 		};
 
 		let site = self.site(node);
-		let given = self.checker.get_type_at_location(attributes);
-		self.seed(given, Depth::Deep, KeepReason::Boundary, &site);
-		if let Some(expected) = self.checker.get_contextual_type(attributes, ContextFlags::None) {
+		let props = self.owned_component_props(node);
+		for &attribute in attributes.properties() {
+			let (value, prop) = match attribute.kind() {
+				Kind::JsxAttribute => {
+					let Some(initializer) = attribute.initializer() else {
+						continue;
+					};
+					let expression = if initializer.kind() == Kind::JsxExpression {
+						initializer.expression()
+					} else {
+						Some(initializer)
+					};
+					let Some(expression) = expression else {
+						continue;
+					};
+					let prop = attribute
+						.name()
+						.filter(|name| name.kind() == Kind::Identifier)
+						.zip(props)
+						.and_then(|(name, props)| self.checker.get_property_of_type(props, name.text()))
+						.map(|prop| self.checker.get_type_of_symbol(prop));
+					(self.checker.get_type_at_location(expression), prop)
+				}
+				Kind::JsxSpreadAttribute => {
+					let Some(expression) = attribute.expression() else {
+						continue;
+					};
+					(self.checker.get_type_at_location(expression), props)
+				}
+				_ => continue,
+			};
+
+			match prop {
+				Some(prop) => self.add_edge(value, prop, &site),
+				None => self.seed(value, Depth::Deep, KeepReason::Boundary, &site),
+			}
+		}
+
+		if props.is_none()
+			&& let Some(expected) = self.checker.get_contextual_type(attributes, ContextFlags::None)
+		{
 			self.seed(expected, Depth::Deep, KeepReason::Boundary, &site);
 		}
+	}
+
+	/// The props an element on an owned component receives, when the renderer is listed.
+	fn owned_component_props(&mut self, node: P<Node>) -> Option<P<Type>> {
+		if !self.pass_through.contains(JSX_RENDERER) {
+			return None;
+		}
+
+		let signature = self.checker.get_resolved_signature(node);
+		let declaration = signature.declaration()?;
+		(self.location_of_node(declaration) == Location::Owned).then(|| self.checker.get_type_at_position(signature, 0))
 	}
 
 	fn jsx_child(&mut self, node: P<Node>) {
@@ -1396,12 +1513,28 @@ impl<'c> Flow<'c> {
 			return;
 		}
 
-		if !self.edge_pairs.insert((source.id(), target.id())) {
+		if !self.edge_pairs.insert((source.id(), target.id(), self.passing)) {
 			return;
 		}
 
-		let source_opaque = self.is_opaque(source);
-		let target_opaque = self.is_opaque(target);
+		let mut source_opaque = self.is_opaque(source);
+		let mut target_opaque = self.is_opaque(target);
+		if let Some(holder) = self.passing {
+			/*
+			 * A listed function's own slots: one that hides its contents holds the value without
+			 * reading it, and its own shapes are looked through. The other side keeps its rules.
+			 */
+			let (library, library_opaque) = match holder {
+				Holder::Target => (target, &mut target_opaque),
+				Holder::Source => (source, &mut source_opaque),
+			};
+			if *library_opaque && !self.is_foreign_object(library) {
+				return;
+			}
+
+			*library_opaque = false;
+		}
+
 		if source_opaque && target_opaque {
 			return;
 		}
@@ -1449,22 +1582,36 @@ impl<'c> Flow<'c> {
 			return;
 		}
 
+		self.add_shape_edges(source, target, site, depth);
+		self.add_signature_edges(source, target, site, depth);
+	}
+
+	/// Links two object shapes: a generic's arguments pairwise, else members of the same name.
+	///
+	/// A listed function's promise covers the shapes it declares and the built-in containers they
+	/// hold, not this build's own shapes: inside those, the ordinary rules apply again.
+	fn add_shape_edges(&mut self, source: P<Type>, target: P<Type>, site: &str, depth: u32) {
+		let passing = self.passing;
 		if is_reference(source) && is_reference(target) && source.target() == target.target() {
+			let owned = source
+				.target()
+				.and_then(|generic| generic.symbol())
+				.is_some_and(|symbol| self.symbol_is_owned(symbol));
+			let inner = if owned { None } else { passing };
 			let source_arguments = self.checker.get_type_arguments(source).to_vec();
 			let target_arguments = self.checker.get_type_arguments(target).to_vec();
 			for (left, right) in source_arguments.into_iter().zip(target_arguments) {
-				self.add_edge_at(left, right, site, depth + 1);
-				self.add_edge_at(right, left, site, depth + 1);
+				self.add_edge_pair(left, right, inner, site, depth + 1);
 			}
 		} else if self.descends_into_members(source) && self.descends_into_members(target) {
 			let properties = self.checker.get_properties_of_type(source).to_vec();
 			for property in properties {
 				match self.checker.get_property_of_type(target, property.name()) {
 					Some(other) => {
+						let owned = self.symbol_is_owned(property) || self.symbol_is_owned(other);
 						let left = self.checker.get_type_of_symbol(property);
 						let right = self.checker.get_type_of_symbol(other);
-						self.add_edge_at(left, right, site, depth + 1);
-						self.add_edge_at(right, left, site, depth + 1);
+						self.add_edge_pair(left, right, if owned { None } else { passing }, site, depth + 1);
 					}
 					None => self.keyed_member(property, target, site, depth),
 				}
@@ -1477,24 +1624,51 @@ impl<'c> Flow<'c> {
 				}
 			}
 		}
+	}
 
+	/// Links two callables: parameters from the target's caller to the source, returns back.
+	fn add_signature_edges(&mut self, source: P<Type>, target: P<Type>, site: &str, depth: u32) {
 		let source_signature = self.checker.get_call_signatures(source).first().copied();
 		let target_signature = self.checker.get_call_signatures(target).first().copied();
-		if let (Some(source_signature), Some(target_signature)) = (source_signature, target_signature) {
-			let count = source_signature
-				.parameters()
-				.len()
-				.min(target_signature.parameters().len());
-			for index in 0..count {
-				let passed = self.checker.get_type_at_position(target_signature, index);
-				let accepted = self.checker.get_type_at_position(source_signature, index);
-				self.add_edge_at(passed, accepted, site, depth + 1);
-			}
+		let (Some(source_signature), Some(target_signature)) = (source_signature, target_signature) else {
+			return;
+		};
 
-			let produced = self.checker.get_return_type_of_signature(source_signature);
-			let expected = self.checker.get_return_type_of_signature(target_signature);
-			self.add_edge_at(produced, expected, site, depth + 1);
+		let count = source_signature
+			.parameters()
+			.len()
+			.min(target_signature.parameters().len());
+		/* Parameters move the other way: whoever holds the target calls the source. */
+		let passing = self.passing;
+		self.passing = passing.map(Holder::other);
+		for index in 0..count {
+			let passed = self.checker.get_type_at_position(target_signature, index);
+			let accepted = self.checker.get_type_at_position(source_signature, index);
+			self.add_edge_at(passed, accepted, site, depth + 1);
 		}
+
+		self.passing = passing;
+		let produced = self.checker.get_return_type_of_signature(source_signature);
+		let expected = self.checker.get_return_type_of_signature(target_signature);
+		self.add_edge_at(produced, expected, site, depth + 1);
+	}
+
+	/// Links two slots both ways under `passing`; the reverse edge has the library on the other side.
+	fn add_edge_pair(&mut self, left: P<Type>, right: P<Type>, passing: Option<Holder>, site: &str, depth: u32) {
+		let outer = self.passing;
+		self.passing = passing;
+		self.add_edge_at(left, right, site, depth);
+		self.passing = passing.map(Holder::other);
+		self.add_edge_at(right, left, site, depth);
+		self.passing = outer;
+	}
+
+	/// Whether a foreign library declared this shape, which a listed function's promise covers.
+	fn is_foreign_object(&self, target: P<Type>) -> bool {
+		target.flags().intersects(TypeFlags::Object)
+			&& target
+				.symbol()
+				.is_some_and(|symbol| self.location_of_symbol(symbol) == Some(Location::Foreign))
 	}
 
 	/// A member meeting a shape that names it only through a string index signature: whoever holds
@@ -1505,13 +1679,14 @@ impl<'c> Flow<'c> {
 			return;
 		};
 
-		if self.symbol_is_owned(property) {
+		let owned = self.symbol_is_owned(property);
+		if owned {
 			self.keep(property.name(), KeepReason::DynamicKey, site);
 		}
 
 		let member = self.checker.get_type_of_symbol(property);
-		self.add_edge_at(member, value, site, depth + 1);
-		self.add_edge_at(value, member, site, depth + 1);
+		let passing = if owned { None } else { self.passing };
+		self.add_edge_pair(member, value, passing, site, depth + 1);
 	}
 
 	/// Spreads every seed backwards along the edges and down through the shapes it reaches.
@@ -1662,6 +1837,40 @@ const MAX_SITES: usize = 4;
 /// How deep one edge decomposes before it stops. Recursive shapes are cut by the pair set; this
 /// bounds a pathological chain of distinct instantiations.
 const MAX_EDGE_DEPTH: u32 = 32;
+
+/// The pass-through entry that covers JSX: roblox-ts compiles every element to this call.
+const JSX_RENDERER: &str = "@rbxts/react#createElement";
+
+/// Which side of an edge a listed library function holds while its slots are being linked.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Holder {
+	Source,
+	Target,
+}
+
+impl Holder {
+	/// The side the library holds on the reverse edge.
+	const fn other(self) -> Self {
+		match self {
+			Self::Source => Self::Target,
+			Self::Target => Self::Source,
+		}
+	}
+}
+
+/// The package a `node_modules` file belongs to: the one or two segments after the last
+/// `node_modules/`, which is the package itself under pnpm's nested store too.
+fn package_of_path(path: &str) -> Option<&str> {
+	let (_, inside) = path.rsplit_once("node_modules/")?;
+	let mut segments = inside.splitn(3, '/');
+	let first = segments.next()?;
+	let length = if first.starts_with('@') {
+		first.len() + 1 + segments.next()?.len()
+	} else {
+		first.len()
+	};
+	Some(&inside[..length])
+}
 
 fn normalize(path: &str) -> String {
 	path.replace('\\', "/")

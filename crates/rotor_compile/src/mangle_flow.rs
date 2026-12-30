@@ -13,6 +13,7 @@
 //!   "ownedRoots": [],
 //!   "keepNames": [],
 //!   "keepNameFiles": ["scripts/javascript/engineNames.json"],
+//!   "passThrough": ["@rbxts/react#useMemo"],
 //!   "report": "out/mangle.flow.json",
 //!   "decisionsOut": "mangle.decisions.json",
 //!   "decisions": "mangle.decisions.json",
@@ -56,6 +57,8 @@ pub struct MangleConfig {
 	pub owned_roots: Vec<String>,
 	/// Spellings that keep their names whatever the analysis concludes.
 	pub keep_names: BTreeSet<String>,
+	/// Library functions, as `package#name`, that hand values through without reading their keys.
+	pub pass_through: BTreeSet<String>,
 	/// Where to write the analysis as JSON, when set.
 	pub report: Option<String>,
 	/// Where to write the decisions for later compiles, when set.
@@ -129,6 +132,7 @@ impl MangleConfig {
 				.map(|root| resolve(root))
 				.collect(),
 			keep_names: strings(&object, "keepNames")?.into_iter().collect(),
+			pass_through: strings(&object, "passThrough")?.into_iter().collect(),
 			report: path("report")?,
 			decisions_out: path("decisionsOut")?,
 			decisions: path("decisions")?,
@@ -152,6 +156,7 @@ impl MangleConfig {
 			owned_roots: self.owned_roots.clone(),
 			entries: self.entries.clone(),
 			keep_names: self.keep_names.clone(),
+			pass_through: self.pass_through.clone(),
 		}
 	}
 
@@ -618,5 +623,14 @@ mod tests {
 		let error = MangleConfig::parse(r#"{"version":1,"analyzeOnly":true,"decisions":"d.json"}"#, "/root")
 			.expect_err("contradiction");
 		assert!(error.contains("analyzeOnly"));
+	}
+
+	#[test]
+	fn the_pass_through_list_reaches_the_analysis() {
+		let config =
+			MangleConfig::parse(r#"{"version":1,"passThrough":["@rbxts/react#useMemo"]}"#, "/root").expect("config");
+		assert!(config.flow_options().pass_through.contains("@rbxts/react#useMemo"));
+		let error = MangleConfig::parse(r#"{"version":1,"passThrough":[1]}"#, "/root").expect_err("a number");
+		assert!(error.contains("passThrough"));
 	}
 }
