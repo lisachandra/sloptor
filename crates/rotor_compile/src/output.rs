@@ -568,6 +568,17 @@ fn build_after_copy(
 	 * program the user wrote, while its checkers are still live.
 	 */
 	let mangling = crate::project::apply_property_mangling(original_program, opts)?;
+	if mangling
+		.as_ref()
+		.is_some_and(crate::project::PropertyMangling::analyze_only)
+	{
+		/* The analysis wrote its report and decisions; nothing is emitted or recorded. */
+		return Ok(BuildResult {
+			output_dir: path_translator.out_dir.clone(),
+			..BuildResult::default()
+		});
+	}
+
 	let selected_paths: HashSet<String> = selected_files
 		.iter()
 		.map(|file| normalize_source_file_path(file.file_name()))

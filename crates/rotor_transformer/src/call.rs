@@ -433,7 +433,7 @@ pub fn transform_property_call_expression_inner(
 			args.insert(0, self_id);
 		}
 		let base = convert_to_indexable_expression(&mut state.ast, base_expression);
-		let callee = state.ast.property_access(base, property_access.name.text());
+		let callee = state.ast.property_access(base, &name);
 		let args = state.ast.list_from(args);
 		return state.ast.call(callee, args);
 	}

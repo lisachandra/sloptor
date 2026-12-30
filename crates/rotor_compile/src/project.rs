@@ -970,6 +970,10 @@ pub(crate) fn compile_project_program(
 	 * compiler already decided on.
 	 */
 	let mangling = apply_property_mangling(program, opts)?;
+	if mangling.as_ref().is_some_and(PropertyMangling::analyze_only) {
+		return Ok(Outputs::new());
+	}
+
 	let pipeline = prepare_compile_pipeline(
 		dir,
 		program,
@@ -1011,20 +1015,27 @@ pub(crate) fn apply_property_mangling(
 	opts: &ProjectOptions,
 ) -> Result<Option<PropertyMangling>, Failure> {
 	if !opts.mangle_config_path.is_empty() {
-		let config = crate::mangle_flow::MangleConfig::load(&opts.mangle_config_path)?;
-		let analysis = rotor_transformer::analyze_flows(program, &config.flow_options());
-		if !analysis.missing_entries().is_empty() {
-			return Err(Failure::bare(Error::message(format!(
-				"mangle config: these entries match no file in the program: {}",
-				analysis.missing_entries().join(", ")
-			))));
+		if !opts.mangle_registry_path.is_empty() {
+			return Err(Failure::bare(Error::message(
+				"--mangle-config and --mangle-registry rename by different rules; pass one",
+			)));
 		}
 
-		if let Some(path) = &config.report {
-			std::fs::write(path, crate::mangle_flow::render_flow_report(&analysis)).map_err(|error| {
-				Failure::bare(Error::message(format!("mangle report: cannot write {path}: {error}")))
-			})?;
+		let mangling = apply_flow_renaming(program, &opts.mangle_config_path)?;
+		if opts.mangle_report_path.is_empty() {
+			return Ok(mangling);
 		}
+
+		/* The old analysis still writes its report beside the new one, for comparing the two. */
+		let analysis = rotor_transformer::analyze(program, &std::collections::BTreeSet::new());
+		let report = crate::mangle_registry::render_project_report(&analysis, program, None)?;
+		std::fs::write(&opts.mangle_report_path, report).map_err(|error| {
+			Failure::bare(Error::message(format!(
+				"mangle report: cannot write {}: {error}",
+				opts.mangle_report_path
+			)))
+		})?;
+		return Ok(mangling);
 	}
 
 	let registry_path = Some(&opts.mangle_registry_path).filter(|path| !path.is_empty());
@@ -1103,18 +1114,100 @@ pub(crate) fn apply_property_mangling(
 		}
 	}
 
-	Ok(Some(PropertyMangling { mangles }))
+	Ok(Some(PropertyMangling {
+		mangles,
+		analyze_only: false,
+	}))
+}
+
+/// `--mangle-config`: decide by boundary flow (or read a decision made earlier), then map every
+/// renamed spelling to its keyed token.
+fn apply_flow_renaming(program: &'static Program, config_path: &str) -> Result<Option<PropertyMangling>, Failure> {
+	use crate::mangle_flow::{Decisions, MangleConfig, assign_tokens, render_flow_report};
+
+	let fail = |message: String| Failure::bare(Error::message(format!("property renaming: {message}")));
+	let write = |path: &str, text: String| {
+		std::fs::write(path, text).map_err(|error| fail(format!("cannot write {path}: {error}")))
+	};
+	let config = MangleConfig::load(config_path)?;
+
+	let decisions = if let Some(path) = &config.decisions {
+		let decisions = Decisions::load(path)?;
+		decisions.verify_inputs(program).map_err(fail)?;
+		decisions
+	} else {
+		let analysis = rotor_transformer::analyze_flows(program, &config.flow_options());
+		if !analysis.missing_entries().is_empty() {
+			return Err(fail(format!(
+				"these entries match no file in the program: {}",
+				analysis.missing_entries().join(", ")
+			)));
+		}
+
+		if let Some(path) = &config.report {
+			write(path, render_flow_report(&analysis))?;
+		}
+
+		/*
+		 * `@persisted` says a saved document holds this spelling. The analysis renaming it means no
+		 * path from the value to the store is visible, so either the marker is stale or the store is
+		 * reached some way the analysis cannot see; renaming would orphan every saved document.
+		 */
+		let deciding = config.release.is_some() || config.decisions_out.is_some();
+		if deciding && !analysis.persisted_conflicts().is_empty() {
+			let conflicts: Vec<String> = analysis
+				.persisted_conflicts()
+				.iter()
+				.map(|(name, site)| format!("`{name}` ({site})"))
+				.collect();
+			return Err(fail(format!(
+				"these `@persisted` names reach no store the analysis can see, so they would be renamed: \
+				 {}. Route the document to its store through a typed boundary, or drop a stale marker.",
+				conflicts.join(", ")
+			)));
+		}
+
+		Decisions::from_analysis(&analysis, program)
+	};
+
+	if let Some(path) = &config.decisions_out {
+		write(path, decisions.render())?;
+	}
+
+	if config.analyze_only {
+		return Ok(Some(PropertyMangling {
+			mangles: std::collections::BTreeMap::new(),
+			analyze_only: true,
+		}));
+	}
+
+	let Some(release) = &config.release else {
+		return Ok(None);
+	};
+
+	let key = config.read_key().map_err(fail)?;
+	let mangles = assign_tokens(&key, release, &decisions).map_err(fail)?;
+	Ok(Some(PropertyMangling {
+		mangles,
+		analyze_only: false,
+	}))
 }
 
 /// The map [`apply_property_mangling`] produced, ready to install on a project context.
 pub(crate) struct PropertyMangling {
 	mangles: std::collections::BTreeMap<String, String>,
+	analyze_only: bool,
 }
 
 impl PropertyMangling {
 	/// The committed map itself, for a consumer that has to rename a name it did not write.
 	pub(crate) fn mangles(&self) -> &std::collections::BTreeMap<String, String> {
 		&self.mangles
+	}
+
+	/// Whether the build stops after the analysis and emits nothing.
+	pub(crate) const fn analyze_only(&self) -> bool {
+		self.analyze_only
 	}
 }
 

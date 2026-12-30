@@ -313,6 +313,8 @@ pub(crate) fn transform_and_render_source_map_detailed(
 		return Ok((Vec::new(), String::new(), diagnostics));
 	}
 
+	check_renamed_fields(state, statements)?;
+
 	let rendered = match source_file {
 		Some(source_file) => state.render_with_source_map(statements, source_file),
 		None => render_ast_bytes(&state.ast, statements).map(|text| (text, String::new())),
@@ -324,6 +326,38 @@ pub(crate) fn transform_and_render_source_map_detailed(
 			value: error.message().to_owned(),
 		}))),
 	}
+}
+
+/// Fails when a renamed spelling is still written as a field name.
+///
+/// Renaming is by spelling, so every emit site that writes a field must ask the one rename point
+/// (`State::mangle_name`). A site that writes the name itself leaves the original spelling beside
+/// the renamed one, and the shipped build reads `nil`. This is the check that makes that a build
+/// failure instead.
+fn check_renamed_fields(
+	state: &State<'_>,
+	statements: rotor_luau::List<rotor_luau::element::Statement>,
+) -> Result<(), Failure> {
+	let Some(renamed) = state.property_mangles.filter(|map| !map.is_empty()) else {
+		return Ok(());
+	};
+
+	let mut bypassed = std::collections::BTreeSet::new();
+	rotor_luau::render::for_each_field_name(&state.ast, statements, |name| {
+		if renamed.contains_key(name) {
+			bypassed.insert(name.to_owned());
+		}
+	});
+	if bypassed.is_empty() {
+		return Ok(());
+	}
+
+	let names: Vec<String> = bypassed.into_iter().collect();
+	Err(Failure::bare(Error::message(format!(
+		"property renaming: {} writes these renamed names as fields without renaming them: {}",
+		state.source_file.file_name(),
+		names.join(", ")
+	))))
 }
 
 /// `preEmitProjectFileDiagnosticsWithOptions`: the per-file half of `ts.getPreEmitDiagnostics`,

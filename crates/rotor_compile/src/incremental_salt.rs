@@ -81,6 +81,19 @@ pub(crate) fn incremental_salt_with_flamework(
 	let macro_inputs = macro_input_values(dir, program);
 
 	let mut payload = gojson::Object::new();
+	if !opts.mangle_config_path.is_empty() {
+		payload = payload.string(
+			"mangleConfig",
+			&crate::mangle_flow::incremental_fingerprint(&opts.mangle_config_path)?,
+		);
+		// The decision is whole-program, exactly like the registry's eligibility below.
+		let inputs: std::collections::BTreeMap<String, String> = program
+			.source_files()
+			.iter()
+			.map(|file| (encode_path(file.file_name()), hex_sha256(file.text().as_bytes())))
+			.collect();
+		payload = payload.raw("mangleInputs", &gojson::string_map(&inputs));
+	}
 	if !opts.mangle_registry_path.is_empty() {
 		let registry_path = if gopath::is_abs(&opts.mangle_registry_path) {
 			opts.mangle_registry_path.clone()

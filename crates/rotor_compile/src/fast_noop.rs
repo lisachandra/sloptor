@@ -211,6 +211,13 @@ fn compute_options_hash(dir: &str, config_path: &str, opts: &ProjectOptions) -> 
 		u8::from(opts.emit_declaration_only),
 	]);
 	hash_rbxts_options(&mut hasher, opts.solution_argv.as_ref());
+	/*
+	 * A renamed build and a readable one of the same sources must never stand in for each other:
+	 * without these a readable rebuild could reuse renamed output, or the reverse.
+	 */
+	hash_opt_str(&mut hasher, Some(&opts.mangle_registry_path));
+	hash_opt_str(&mut hasher, Some(&opts.mangle_report_path));
+	hash_opt_str(&mut hasher, Some(&opts.mangle_config_path));
 	hasher.finalize().into()
 }
 
@@ -558,7 +565,15 @@ fn validate_dirs_zero_copy(cursor: &mut &[u8], written_mtime: i128) -> Option<us
 /// proceeds with the full incremental build.
 #[must_use]
 pub fn try_fast_noop_project(project_dir: &str, opts: &ProjectOptions) -> Option<Result<BuildResult, BuildFailure>> {
-	if !opts.overlays.is_empty() || opts.emit_declaration_only || opts.census.is_some() {
+	/*
+	 * Renaming reads the key, the decisions and every source: a cached result cannot prove none of
+	 * them changed, and skipping the build would also skip writing its report and decisions.
+	 */
+	if !opts.overlays.is_empty()
+		|| opts.emit_declaration_only
+		|| opts.census.is_some()
+		|| !opts.mangle_config_path.is_empty()
+	{
 		return None;
 	}
 	let (dir, config_path) = resolve_project_paths(project_dir, &opts.ts_config_path)?;

@@ -279,6 +279,8 @@ fn transform_class_constructor(
 			let param_id = transform_identifier_defined(state, parameter_name);
 			let self_id = state.ast.global_id("self");
 			let property_name = any_identifier_name(state, param_id);
+			// `constructor(private x)` declares the property `x`, so it renames like every other member.
+			let property_name = state.mangle_name(&property_name);
 			let target = state.ast.property_access(self_id, property_name);
 			let assignment = state.ast.assignment(target, AssignmentOperator::Assign, param_id);
 			state.set_node_source_position(assignment, parameter);

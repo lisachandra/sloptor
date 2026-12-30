@@ -37,6 +37,7 @@ mod incremental;
 mod incremental_flamework;
 mod incremental_flamework_build;
 mod incremental_plugin_salt;
+mod mangle_flow;
 mod incremental_signature;
 mod incremental_signature_build;
 mod jecs_native;
