@@ -189,6 +189,16 @@ fn dispatch(parsed: Cli, streams: &mut Streams) -> Result<(), Failure> {
 		Command::Lsp(command) => crate::lsp::run(command, streams),
 		Command::ApiServer => crate::api_server::run(),
 		Command::GenDocs(command) => gen_docs::write(&command.dir).map_err(Failure::Runtime),
+		Command::MangleSpellings(command) => {
+			let spellings = rotor_compile::mangle_flow::spellings(&command.config)
+				.map_err(|failure| Failure::Runtime(failure.to_string()))?;
+			let text = serde_json::to_string(&spellings)
+				.map_err(|error| Failure::Runtime(format!("spellings did not serialise: {error}")))?;
+			streams
+				.out
+				.write_all(text.as_bytes())
+				.map_err(|error| Failure::Runtime(format!("spellings write failed: {error}")))
+		}
 		Command::Schema(command) => {
 			let schema = if command.rbxts {
 				rotor_compile::rbxts_schema::RBXTS_TS_CONFIG_SCHEMA

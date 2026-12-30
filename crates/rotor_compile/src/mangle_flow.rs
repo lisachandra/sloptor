@@ -390,6 +390,33 @@ const TOKEN_LENGTH: usize = 5;
 
 const TOKEN_ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 
+/// The token a renamed build gave each spelling, read from the config it compiled with and the
+/// decisions it wrote (`decisions`, else `decisionsOut`).
+///
+/// For a test harness that drives a renamed build with code written against source names. It
+/// needs the key, so it tells its caller nothing the key does not; the caller keeps the result in
+/// memory and never writes it anywhere a shipped artifact or a log could carry it.
+///
+/// # Errors
+///
+/// Fails without a release, a decision list or the key.
+pub fn spellings(config_path: &str) -> Result<BTreeMap<String, String>, Failure> {
+	let fail = |message: String| Failure::bare(Error::message(format!("mangle config {config_path}: {message}")));
+	let config = MangleConfig::load(config_path)?;
+	let release = config
+		.release
+		.as_deref()
+		.ok_or_else(|| fail("tokens need a `release`".to_owned()))?;
+	let path = config
+		.decisions
+		.as_deref()
+		.or(config.decisions_out.as_deref())
+		.ok_or_else(|| fail("tokens need `decisions` or `decisionsOut` to name the decision list".to_owned()))?;
+	let decisions = Decisions::load(path)?;
+	let key = config.read_key().map_err(fail)?;
+	assign_tokens(&key, release, &decisions).map_err(fail)
+}
+
 /// The token for every renamed spelling.
 ///
 /// Anchored spellings are assigned first, from the key alone, so their tokens do not depend on

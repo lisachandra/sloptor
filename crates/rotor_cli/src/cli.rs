@@ -222,6 +222,9 @@ pub enum Command {
 	/// Write the CLI reference as MDX pages for the docs site
 	#[usage(name = "gen-docs", hide)]
 	GenDocs(GenDocsCommand),
+	/// Print the token a renamed build gave each spelling, as JSON (for test harnesses)
+	#[usage(name = "mangle-spellings", hide)]
+	MangleSpellings(MangleSpellingsCommand),
 }
 
 /// `sloptor build`
@@ -603,6 +606,14 @@ pub struct SchemaCommand {
 	/// Print the tsconfig.json "rbxts" extension schema instead of the rotor.toml schema
 	#[usage(long, bool_value, negate = "--no-rbxts")]
 	pub rbxts: bool,
+}
+
+/// `sloptor mangle-spellings`
+#[derive(Debug, usage_rs::Args)]
+pub struct MangleSpellingsCommand {
+	/// The `--mangle-config` file the renamed build compiled with; it must name its decision list
+	#[usage(arg, value_name = "CONFIG", value_hint = ValueHint::FilePath)]
+	pub config: String,
 }
 
 /// `sloptor gen-docs`

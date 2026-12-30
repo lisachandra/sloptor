@@ -87,6 +87,29 @@ fn a_compile_reads_the_decisions_an_earlier_analysis_wrote() {
 }
 
 #[test]
+fn spellings_match_the_tokens_the_build_emitted() {
+	let (temp, options) =
+		project(r#"{"version":1,"release":"1.0.0","keyFile":"key.txt","decisionsOut":"decisions.json"}"#);
+	build(&temp.dir(), &options);
+	let text = output(&temp);
+	let config = temp.join("mangle.config.json").to_string_lossy().into_owned();
+	let spellings = crate::mangle_flow::spellings(&config).expect("spellings");
+	let speed = spellings.get("speed").expect("a token for a renamed spelling");
+	assert!(
+		text.contains(&format!("car.{speed}")),
+		"{speed} is not what the build emitted:\n{text}"
+	);
+	assert!(!spellings.contains_key("sentField"), "a kept spelling has a token");
+
+	temp.write(
+		"mangle.config.json",
+		r#"{"version":1,"release":"1.0.0","keyFile":"key.txt"}"#,
+	);
+	let error = crate::mangle_flow::spellings(&config).expect_err("no decision list");
+	assert!(error.to_string().contains("decision list"), "{error}");
+}
+
+#[test]
 fn the_same_key_and_release_emit_the_same_bytes() {
 	let (first, options) = project(r#"{"version":1,"release":"1.0.0","keyFile":"key.txt"}"#);
 	build(&first.dir(), &options);
