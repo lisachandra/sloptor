@@ -343,6 +343,10 @@ pub struct BuildCommand {
 	#[usage(long = "mangle-report", value_name = "PATH", help_heading = "Emit")]
 	pub mangle_report: Option<String>,
 
+	/// Property renaming by boundary flow, configured by a JSON file (default: none)
+	#[usage(long = "mangle-config", value_name = "PATH", help_heading = "Emit")]
+	pub mangle_config: Option<String>,
+
 	/// Only emit declaration files for a solution build (requires --build)
 	#[usage(
 		long = "emit-declaration-only",

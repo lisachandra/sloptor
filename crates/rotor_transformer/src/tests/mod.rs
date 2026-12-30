@@ -22,6 +22,7 @@ mod loops;
 mod nodemodulespath;
 mod operators;
 mod optionalchain;
+mod propertyflow;
 mod propertymangle;
 mod refwalker;
 mod runtimelib;

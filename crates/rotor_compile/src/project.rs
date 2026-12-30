@@ -249,6 +249,8 @@ pub struct ProjectOptions {
 	/// Where to write the property-mangling analysis as JSON (#836). Empty disables it. This is
 	/// how the project's registry generator learns which names the compiler considers safe.
 	pub mangle_report_path: String,
+	/// The `--mangle-config` file for renaming by boundary flow. Empty disables it.
+	pub mangle_config_path: String,
 	/// The inverse of upstream `optimizedLoops`.
 	pub no_optimized_loops: bool,
 	/// The inverse of upstream `luau`: emit `.lua`.
@@ -1008,6 +1010,23 @@ pub(crate) fn apply_property_mangling(
 	program: &'static Program,
 	opts: &ProjectOptions,
 ) -> Result<Option<PropertyMangling>, Failure> {
+	if !opts.mangle_config_path.is_empty() {
+		let config = crate::mangle_flow::MangleConfig::load(&opts.mangle_config_path)?;
+		let analysis = rotor_transformer::analyze_flows(program, &config.flow_options());
+		if !analysis.missing_entries().is_empty() {
+			return Err(Failure::bare(Error::message(format!(
+				"mangle config: these entries match no file in the program: {}",
+				analysis.missing_entries().join(", ")
+			))));
+		}
+
+		if let Some(path) = &config.report {
+			std::fs::write(path, crate::mangle_flow::render_flow_report(&analysis)).map_err(|error| {
+				Failure::bare(Error::message(format!("mangle report: cannot write {path}: {error}")))
+			})?;
+		}
+	}
+
 	let registry_path = Some(&opts.mangle_registry_path).filter(|path| !path.is_empty());
 	let report_path = Some(&opts.mangle_report_path).filter(|path| !path.is_empty());
 	if registry_path.is_none() && report_path.is_none() {

@@ -1006,7 +1006,7 @@ fn is_numeric_literal(node: P<Node>) -> bool {
 ///
 /// Covers the `$range` counter and every other `number`-typed key, not just a numeric literal. An
 /// index whose type is `number` is an array position; it can never name a property.
-fn is_numeric_key(node: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
+pub(crate) fn is_numeric_key(node: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
 	if is_numeric_literal(node) {
 		return true;
 	}
@@ -1022,7 +1022,7 @@ fn is_numeric_key(node: P<Node>, checker: &mut TypeChecker<'_>) -> bool {
 /// `obj["a" | "b"]` — a variable annotated as a string-literal union, which is how a `as const`
 /// array loop is typed. Anything wider (a `string`, an index signature, an unresolved type) yields
 /// `None`, and the caller fails closed.
-fn finite_string_keys(checker: &mut TypeChecker<'_>, node: P<Node>) -> Option<Vec<String>> {
+pub(crate) fn finite_string_keys(checker: &mut TypeChecker<'_>, node: P<Node>) -> Option<Vec<String>> {
 	let checked = checker.get_type_at_location(node);
 	let types = if checked.is_union() {
 		checked.types()
@@ -1051,7 +1051,7 @@ fn finite_string_keys(checker: &mut TypeChecker<'_>, node: P<Node>) -> Option<Ve
 /// others, so both conventions are accepted: a leading/trailing pair of `"`, `'` or backticks is
 /// stripped when present, and the raw text is used when it is not. A non-string literal yields
 /// `None` rather than a bogus name.
-fn string_literal_text(node: P<Node>) -> Option<String> {
+pub(crate) fn string_literal_text(node: P<Node>) -> Option<String> {
 	if !tsast::is_string_literal(node) && !tsast::is_no_substitution_template_literal(node) {
 		return None;
 	}
@@ -1082,7 +1082,7 @@ fn string_literal_text(node: P<Node>) -> Option<String> {
 /// candidate. Those deeper names are Roblox Instance names, and `ReactTemplate.fromInstance`
 /// resolves them by `child.Name` at runtime: renaming `BoostInner` in `templateChildren` orphaned
 /// the child and broke every template-backed component.
-fn collect_declared_property_names(source_file: P<tsast::SourceFile>, out: &mut Vec<String>) {
+pub(crate) fn collect_declared_property_names(source_file: P<tsast::SourceFile>, out: &mut Vec<String>) {
 	fn is_member_declaration(node: P<Node>) -> bool {
 		tsast::is_property_declaration(node)
 			|| tsast::is_property_signature_declaration(node)
@@ -1347,7 +1347,7 @@ fn has_macro_metadata(declaration: P<Node>) -> bool {
 /// The tag has no comment text, so it is matched by name rather than by parsing flags: `@public`
 /// and `@persisted` are the whole tag, unlike `@metadata macro` where the flag lives in the
 /// comment body.
-fn has_bare_tag(declaration: P<Node>, tag_name: &str) -> bool {
+pub(crate) fn has_bare_tag(declaration: P<Node>, tag_name: &str) -> bool {
 	for jsdoc in declaration.jsdoc(None) {
 		if jsdoc_tags(*jsdoc).iter().any(|tag| tag.tag_name().text() == tag_name) {
 			return true;
@@ -1411,7 +1411,7 @@ fn containing_interface_is_public(node: P<Node>) -> bool {
 }
 
 /// Whether `declaration` has a `@<tag_name>` JSDoc tag carrying `flag` in its comment body.
-fn jsdoc_flag(declaration: P<Node>, tag_name: &str, flag: &str) -> bool {
+pub(crate) fn jsdoc_flag(declaration: P<Node>, tag_name: &str, flag: &str) -> bool {
 	for jsdoc in declaration.jsdoc(None) {
 		for tag in jsdoc_tags(*jsdoc) {
 			if tag.tag_name().text() != tag_name {
@@ -1656,68 +1656,73 @@ fn collect_anchored_names(program: &'static Program, analysis: &mut MangleAnalys
 /// Our own exports are *not* exempt (#848): `get_export_pair` mangles the key and the named-import
 /// read applies the same rename, so both sides move together. `export default` keeps its literal
 /// spelling at that site, since `default` is syntax rather than a symbol.
-fn exempt_exported_names(program: &'static Program, analysis: &mut MangleAnalysis) {
-	fn descend(node: P<Node>, out: &mut Vec<String>) {
-		/*
-		 * `export { a as b }` exports under `b`, and `export * from "./m"` exports whatever that
-		 * module exports — which its own visit already covers.
-		 */
-		if tsast::is_export_specifier(node) {
-			if let Some(name) = node.name() {
-				out.push(name.text().to_owned());
-			}
+/// Every name a file exports, for the foreign half of the export rule.
+pub(crate) fn collect_foreign_export_names(source_file: P<tsast::SourceFile>, out: &mut Vec<String>) {
+	collect_export_names(source_file.as_node(), out);
+}
 
-			return;
+fn collect_export_names(node: P<Node>, out: &mut Vec<String>) {
+	/*
+	 * `export { a as b }` exports under `b`, and `export * from "./m"` exports whatever that
+	 * module exports — which its own visit already covers.
+	 */
+	if tsast::is_export_specifier(node) {
+		if let Some(name) = node.name() {
+			out.push(name.text().to_owned());
 		}
 
-		if tsast::is_export_assignment(node) {
-			if let Some(expression) = node.expression()
-				&& expression.kind() == Kind::Identifier
-			{
-				out.push(expression.text().to_owned());
-			}
+		return;
+	}
 
-			return;
+	if tsast::is_export_assignment(node) {
+		if let Some(expression) = node.expression()
+			&& expression.kind() == Kind::Identifier
+		{
+			out.push(expression.text().to_owned());
 		}
 
-		/*
-		 * `export const x = ..` puts the modifier on the *statement* and the name on a nested
-		 * `VariableDeclaration`, so `node.name()` is empty here. The declarations are read
-		 * explicitly for that reason.
-		 *
-		 * A destructured declaration (`export const { readSecurityStates } = projector`) has no
-		 * single name: the export table keys off the *binding*, not the member it reads, so the
-		 * binding names are what have to keep their spelling.
-		 */
-		if tsast::has_syntactic_modifier(node, ModifierFlags::Export) {
-			if tsast::is_variable_statement(node) {
-				let declaration_list = node.as_variable_statement().declaration_list;
-				for &declaration in declaration_list.as_variable_declaration_list().declarations.nodes() {
-					match declaration.name() {
-						Some(name) if name.kind() == Kind::Identifier => {
-							out.push(name.text().to_owned());
-						}
-						Some(pattern) => collect_binding_names(pattern, out),
-						None => (),
+		return;
+	}
+
+	/*
+	 * `export const x = ..` puts the modifier on the *statement* and the name on a nested
+	 * `VariableDeclaration`, so `node.name()` is empty here. The declarations are read
+	 * explicitly for that reason.
+	 *
+	 * A destructured declaration (`export const { readSecurityStates } = projector`) has no
+	 * single name: the export table keys off the *binding*, not the member it reads, so the
+	 * binding names are what have to keep their spelling.
+	 */
+	if tsast::has_syntactic_modifier(node, ModifierFlags::Export) {
+		if tsast::is_variable_statement(node) {
+			let declaration_list = node.as_variable_statement().declaration_list;
+			for &declaration in declaration_list.as_variable_declaration_list().declarations.nodes() {
+				match declaration.name() {
+					Some(name) if name.kind() == Kind::Identifier => {
+						out.push(name.text().to_owned());
 					}
+					Some(pattern) => collect_binding_names(pattern, out),
+					None => (),
 				}
-			} else if let Some(name) = node.name()
-				&& !tsast::is_computed_property_name(name)
-			{
-				out.push(name.text().to_owned());
 			}
-		}
-
-		let mut children = Vec::new();
-		node.for_each_child(&mut |child| {
-			children.push(child);
-			false
-		});
-		for child in children {
-			descend(child, out);
+		} else if let Some(name) = node.name()
+			&& !tsast::is_computed_property_name(name)
+		{
+			out.push(name.text().to_owned());
 		}
 	}
 
+	let mut children = Vec::new();
+	node.for_each_child(&mut |child| {
+		children.push(child);
+		false
+	});
+	for child in children {
+		collect_export_names(child, out);
+	}
+}
+
+fn exempt_exported_names(program: &'static Program, analysis: &mut MangleAnalysis) {
 	for &source_file in program.source_files() {
 		/*
 		 * Only foreign exports are exempt. One of ours is renamed at both ends — the table key by
@@ -1729,7 +1734,7 @@ fn exempt_exported_names(program: &'static Program, analysis: &mut MangleAnalysi
 		}
 
 		let mut names = Vec::new();
-		descend(source_file.as_node(), &mut names);
+		collect_export_names(source_file.as_node(), &mut names);
 		for name in names {
 			analysis
 				.exempt

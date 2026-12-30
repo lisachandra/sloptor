@@ -85,6 +85,7 @@ pub fn collect(command: BuildCommand) -> Result<BuildArgs, Failure> {
 			luau_types: either(command.luau_types, command.no_luau_types),
 			mangle_registry: command.mangle_registry,
 			mangle_report: command.mangle_report,
+			mangle_config: command.mangle_config,
 			// `rbxts.runtimeRoots` is tsconfig-only: no CLI flag sets it.
 			..PartialOptions::default()
 		},

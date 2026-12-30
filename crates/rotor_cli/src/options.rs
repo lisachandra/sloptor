@@ -31,6 +31,8 @@ pub struct PartialOptions {
 	pub mangle_registry: Option<String>,
 	/// `--mangle-report`: where to write the analysis as JSON (#836).
 	pub mangle_report: Option<String>,
+	/// `--mangle-config`: property renaming by boundary flow.
+	pub mangle_config: Option<String>,
 }
 
 impl PartialOptions {
@@ -84,6 +86,8 @@ pub struct MergedOptions {
 	pub mangle_registry: String,
 	/// Where the property-mangling analysis is written (#836); empty disables it.
 	pub mangle_report: String,
+	/// The boundary-flow renaming config; empty disables it.
+	pub mangle_config: String,
 	/// The argv layer of the merge.
 	pub argv: Option<PartialOptions>,
 	pub builders: Option<i64>,
@@ -115,6 +119,7 @@ impl Default for MergedOptions {
 			emit_declaration_only: false,
 			mangle_registry: String::new(),
 			mangle_report: String::new(),
+			mangle_config: String::new(),
 			argv: None,
 			builders: None,
 			checkers: None,
@@ -167,6 +172,10 @@ pub fn merge_project_options(base: MergedOptions, layers: &[Option<&PartialOptio
 
 		if let Some(path) = &layer.mangle_report {
 			out.mangle_report.clone_from(path);
+		}
+
+		if let Some(path) = &layer.mangle_config {
+			out.mangle_config.clone_from(path);
 		}
 	}
 	out
@@ -253,6 +262,7 @@ pub fn project_compile_options(ts_config_path: &str, opts: &MergedOptions) -> Pr
 	compiled.luau_types = opts.luau_types;
 	compiled.mangle_registry_path.clone_from(&opts.mangle_registry);
 	compiled.mangle_report_path.clone_from(&opts.mangle_report);
+	compiled.mangle_config_path.clone_from(&opts.mangle_config);
 	compiled.write_only_changed = opts.write_only_changed;
 	compiled.emit_declaration_only = opts.emit_declaration_only;
 	compiled.builders = opts.builders;
