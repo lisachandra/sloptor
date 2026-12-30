@@ -145,6 +145,24 @@ fn a_runtime_name_is_spelled_the_way_the_build_spells_the_member() {
 }
 
 #[test]
+fn a_map_literal_keyed_by_a_renamed_spelling_keeps_its_keys() {
+	// The map's keys are strings the program wrote; only the member is renamed.
+	let with_map = format!("{SOURCE}\nconst speeds = new Map<string, number>([[\"speed\", 2]]);\nprint(speeds);\n");
+	let (temp, options) = project(r#"{"version":1,"release":"1.0.0","keyFile":"key.txt"}"#);
+	temp.write("src/main.ts", &with_map);
+	temp.write(
+		"src/map.d.ts",
+		"interface Map<K, V> { readonly size: number }\n\
+		 interface MapConstructor { new <K, V>(entries: ReadonlyArray<readonly [K, V]>): Map<K, V> }\n\
+		 declare const Map: MapConstructor;\n",
+	);
+	build(&temp.dir(), &options);
+	let text = output(&temp);
+	assert!(!text.contains("car.speed"), "the member kept its spelling:\n{text}");
+	assert!(text.contains("speed = 2"), "the map lost its key:\n{text}");
+}
+
+#[test]
 fn every_member_form_shares_one_token() {
 	let (temp, options) = project(r#"{"version":1,"release":"1.0.0","keyFile":"key.txt"}"#);
 	temp.write(

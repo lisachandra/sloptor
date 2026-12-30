@@ -343,8 +343,10 @@ fn check_renamed_fields(
 	};
 
 	let mut bypassed = std::collections::BTreeSet::new();
-	rotor_luau::render::for_each_field_name(&state.ast, statements, |name| {
-		if renamed.contains_key(name) {
+	rotor_luau::render::for_each_field_name(&state.ast, statements, |name, key| {
+		/* A key the program wrote as a string literal, such as a `Map` literal's, is data. */
+		let written = key.is_some_and(|key| state.written_strings.contains(&key));
+		if !written && renamed.contains_key(name) {
 			bypassed.insert(name.to_owned());
 		}
 	});

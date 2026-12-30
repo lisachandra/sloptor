@@ -53,7 +53,12 @@ pub fn transform_string_literal(state: &mut State<'_>, node: P<Node>) -> NodeId 
 	} else {
 		text
 	};
-	state.ast.str(text)
+	let string = state.ast.str(text);
+	if state.is_mangling() {
+		state.written_strings.insert(string);
+	}
+
+	string
 }
 
 /// Whether `node` is the first argument of a call to a function tagged `@runtimeName`: code asking

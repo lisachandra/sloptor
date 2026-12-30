@@ -117,6 +117,12 @@ pub(super) fn map_constructor(state: &mut State<'_>, node: P<Node>) -> NodeId {
 				return state.ast.none();
 			};
 			let field = state.ast.map_field(key, value);
+			/* The field adopts a copy of the entry's key; a key the program wrote stays data. */
+			if state.written_strings.contains(&key)
+				&& let Some(copied) = state.ast.get::<rotor_luau::MapField>(field).map(|field| field.index)
+			{
+				state.written_strings.insert(copied);
+			}
 			state.ast.list_push(fields, field);
 		}
 		return state.ast.map(fields);

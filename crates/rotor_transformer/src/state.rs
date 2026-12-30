@@ -267,6 +267,9 @@ pub struct State<'a> {
 	pub skip_semantic_diagnostics: bool,
 	/// The property-mangling map, empty when mangling is off.
 	pub property_mangles: Option<&'a std::collections::BTreeMap<String, String>>,
+	/// While mangling: the string nodes the program wrote as literals. A `Map` literal makes them
+	/// table keys, which are data rather than member names, so the rename check passes over them.
+	pub written_strings: FxHashSet<NodeId>,
 	/// `export =` was seen.
 	pub has_export_equals: bool,
 	/// `export ... from` was seen.
@@ -354,6 +357,7 @@ impl<'a> State<'a> {
 			is_luau_typed: false,
 			skip_semantic_diagnostics: options.skip_semantic_diagnostics,
 			property_mangles: options.property_mangles,
+			written_strings: FxHashSet::default(),
 			has_export_equals: false,
 			has_export_from: false,
 			prereq_stack: Vec::new(),

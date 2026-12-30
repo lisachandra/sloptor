@@ -106,24 +106,26 @@ pub fn render_ast_bytes(ast: &Ast, statements: List<element::Statement>) -> Rend
 }
 
 /// Calls `visit` with every name `statements` writes in a field position the emitter chose:
-/// `a.name`, `a:name()`, `function a:name()` and `{ name = v }`.
+/// `a.name`, `a:name()`, `function a:name()` and `{ name = v }`, with the key's string node for
+/// a table field.
 ///
 /// Property renaming uses it to prove that no field was written without going through the
 /// rename: a renamed spelling still present here is an emit site that bypassed it. `a["name"]`
 /// is left out on purpose: it is a string the program wrote (`set.has("name")`), not a property
-/// name the emitter spelled.
-pub fn for_each_field_name(ast: &Ast, statements: List<element::Statement>, visit: impl FnMut(&str)) {
+/// name the emitter spelled. The key node lets the caller pass over table keys that are such
+/// strings too, like a `Map` literal's.
+pub fn for_each_field_name(ast: &Ast, statements: List<element::Statement>, visit: impl FnMut(&str, Option<NodeId>)) {
 	struct Fields<F>(F);
 
-	impl<'a, F: FnMut(&str)> Visitor<'a> for Fields<F> {
+	impl<'a, F: FnMut(&str, Option<NodeId>)> Visitor<'a> for Fields<F> {
 		fn before(&mut self, ast: &'a Ast, node: NodeId) {
 			match ast.data(node) {
-				NodeData::PropertyAccessExpression(access) => (self.0)(&access.name),
-				NodeData::MethodCallExpression(call) => (self.0)(&call.name),
-				NodeData::MethodDeclaration(method) => (self.0)(&method.name),
+				NodeData::PropertyAccessExpression(access) => (self.0)(&access.name, None),
+				NodeData::MethodCallExpression(call) => (self.0)(&call.name, None),
+				NodeData::MethodDeclaration(method) => (self.0)(&method.name, None),
 				NodeData::MapField(field) => {
 					if let NodeData::StringLiteral(literal) = ast.data(field.index) {
-						(self.0)(&literal.value);
+						(self.0)(&literal.value, Some(field.index));
 					}
 				}
 				_ => {}
