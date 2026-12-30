@@ -580,8 +580,37 @@ save(document);
 		],
 		|_| FlowOptions::default(),
 		|analysis| {
-			assert_kept(analysis, "presets", KeepReason::Boundary);
+			assert_kept(analysis, "presets", KeepReason::ForeignDeclaration);
 			assert_kept(analysis, "payload", KeepReason::Boundary);
+		},
+	);
+}
+
+#[test]
+fn members_added_to_a_library_interface_keep_their_names_without_a_store() {
+	// The matter shape: a registry the library fills and reads by the names it is sent.
+	let package = r#"
+export interface Components {}
+export declare const Components: Components;
+"#;
+	let manifest = r#"{ "name": "pkg", "version": "1.0.0", "types": "index.d.ts" }"#;
+	let source = r#"
+import { Components } from "pkg";
+declare module "pkg" {
+	interface Components { MatchState: { blueScore: number } }
+}
+print(Components.MatchState.blueScore);
+"#;
+	analyze(
+		&[
+			("node_modules/pkg/package.json", manifest),
+			("node_modules/pkg/index.d.ts", package),
+			("src/main.ts", source),
+		],
+		|_| FlowOptions::default(),
+		|analysis| {
+			assert_kept(analysis, "MatchState", KeepReason::ForeignDeclaration);
+			assert_kept(analysis, "blueScore", KeepReason::Boundary);
 		},
 	);
 }
@@ -618,7 +647,7 @@ function apply(adapter: Adapter) {
 		],
 		|_| FlowOptions::default(),
 		|analysis| {
-			assert_kept(analysis, "presets", KeepReason::Boundary);
+			assert_kept(analysis, "presets", KeepReason::ForeignDeclaration);
 			assert_kept(analysis, "ruleset", KeepReason::Boundary);
 		},
 	);

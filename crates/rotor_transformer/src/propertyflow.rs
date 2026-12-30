@@ -1100,6 +1100,22 @@ impl<'c> Flow<'c> {
 		}
 
 		/*
+		 * A member this build adds to a library's interface (`declare module "pkg" { interface … }`)
+		 * is part of that library's contract: the library reads it, often by a key it is handed at
+		 * runtime, so the member and everything its value carries keep their spelling.
+		 */
+		if self.augments_foreign_interface(node) {
+			self.candidate(name, &site);
+			self.keep(name, KeepReason::ForeignDeclaration, &site);
+			if let Some(symbol) = self.checker.get_symbol_at_location(name_node) {
+				let member = self.checker.get_type_of_symbol(symbol);
+				self.seed(member, Depth::Deep, KeepReason::Boundary, &site);
+			}
+
+			return;
+		}
+
+		/*
 		 * An object literal member that satisfies a foreign type keeps that type's spelling: the
 		 * package's own code calls it by name.
 		 */
@@ -1116,6 +1132,27 @@ impl<'c> Flow<'c> {
 		}
 
 		self.candidate(name, &site);
+	}
+
+	/// Whether `member` is declared in an interface that merges into one a library or the engine
+	/// declares.
+	fn augments_foreign_interface(&mut self, member: P<Node>) -> bool {
+		let Some(interface) = member
+			.parent()
+			.filter(|&parent| tsast::is_interface_declaration(parent))
+		else {
+			return false;
+		};
+		let Some(name) = interface.name() else {
+			return false;
+		};
+
+		self.checker.get_symbol_at_location(name).is_some_and(|symbol| {
+			symbol
+				.declarations()
+				.iter()
+				.any(|&declaration| self.location_of_node(declaration) == Location::Foreign)
+		})
 	}
 
 	fn literal_member_is_foreign(&mut self, member: P<Node>, name: &str) -> bool {
