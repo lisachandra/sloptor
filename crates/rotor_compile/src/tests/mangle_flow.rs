@@ -120,6 +120,31 @@ fn a_super_call_reaches_the_renamed_method() {
 }
 
 #[test]
+fn a_runtime_name_is_spelled_the_way_the_build_spells_the_member() {
+	let with_names = format!(
+		"{SOURCE}\n/** @runtimeName */\nfunction runtimeName(name: string): string {{ return name; }}\n\
+		 print(runtimeName(\"speed\"), runtimeName(\"sentField\"));\n"
+	);
+	let (temp, options) = project(r#"{"version":1,"release":"1.0.0","keyFile":"key.txt"}"#);
+	temp.write("src/main.ts", &with_names);
+	build(&temp.dir(), &options);
+	let text = output(&temp);
+	assert!(
+		!text.contains("speed"),
+		"a renamed member's runtime name kept its spelling:\n{text}"
+	);
+	assert!(
+		text.contains("\"sentField\""),
+		"a kept member's runtime name changed:\n{text}"
+	);
+
+	let (readable, options) = project(r#"{"version":1}"#);
+	readable.write("src/main.ts", &with_names);
+	build(&readable.dir(), &options);
+	assert!(output(&readable).contains("\"speed\""));
+}
+
+#[test]
 fn every_member_form_shares_one_token() {
 	let (temp, options) = project(r#"{"version":1,"release":"1.0.0","keyFile":"key.txt"}"#);
 	temp.write(

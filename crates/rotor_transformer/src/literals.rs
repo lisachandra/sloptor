@@ -2,7 +2,7 @@
 //! names and parenthesized expressions.
 
 use rotor_luau::{Array, Map};
-use rotor_tsrs::ast as tsast;
+use rotor_tsrs::ast::{self as tsast, SymbolFlags};
 use rotor_tsrs::scanner;
 
 use crate::call::convert_to_indexable_expression;
@@ -48,7 +48,45 @@ pub fn create_string_from_literal(state: &State<'_>, node: P<Node>) -> String {
 /// `transformStringLiteral`: the raw inner text; the renderer picks the quote style.
 pub fn transform_string_literal(state: &mut State<'_>, node: P<Node>) -> NodeId {
 	let text = create_string_from_literal(state, node);
+	let text = if names_a_runtime_member(state, node) {
+		state.mangle_name(&text)
+	} else {
+		text
+	};
 	state.ast.str(text)
+}
+
+/// Whether `node` is the first argument of a call to a function tagged `@runtimeName`: code asking
+/// how this build spells a member or export, so the literal is spelled the way the build spells it.
+/// A test that reads keys at runtime names what it expects through such a function.
+fn names_a_runtime_member(state: &mut State<'_>, node: P<Node>) -> bool {
+	if !state.is_mangling() {
+		return false;
+	}
+
+	let Some(parent) = node.parent() else {
+		return false;
+	};
+	if parent.kind() != Kind::CallExpression {
+		return false;
+	}
+
+	let call = parent.as_call_expression();
+	if call.arguments.nodes().first() != Some(&node) {
+		return false;
+	}
+
+	let Some(mut symbol) = state.ck().get_symbol_at_location(call.expression) else {
+		return false;
+	};
+	if symbol.flags().intersects(SymbolFlags::Alias) {
+		symbol = state.ck().get_aliased_symbol(symbol);
+	}
+
+	symbol
+		.declarations()
+		.iter()
+		.any(|&declaration| crate::propertymangle::has_bare_tag(declaration, "runtimeName"))
 }
 
 /// `transformInterpolatedStringPart`: the raw text; the renderer escapes braces and newlines.
