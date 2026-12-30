@@ -60,6 +60,9 @@ pub enum KeepReason {
 	PublicMarker,
 	/// Baked into a schema by a macro that does not cooperate with renaming.
 	MacroTypeArgument,
+	/// A field the emitter writes on its own: a class's `new`, the iterator protocol, the runtime
+	/// library's members.
+	CompilerName,
 }
 
 impl KeepReason {
@@ -76,6 +79,7 @@ impl KeepReason {
 			Self::Boundary => "boundary",
 			Self::PublicMarker => "public marker",
 			Self::MacroTypeArgument => "macro type argument",
+			Self::CompilerName => "compiler name",
 		}
 	}
 }
@@ -115,6 +119,8 @@ pub struct FlowAnalysis {
 	deciding_files: Vec<String>,
 	following_files: usize,
 	missing_entries: Vec<String>,
+	owned_files: Vec<String>,
+	reserved: BTreeSet<String>,
 }
 
 impl FlowAnalysis {
@@ -160,6 +166,19 @@ impl FlowAnalysis {
 	#[must_use]
 	pub fn missing_entries(&self) -> &[String] {
 		&self.missing_entries
+	}
+
+	/// The program's own files, deciding and following, as the program names them.
+	#[must_use]
+	pub fn owned_files(&self) -> &[String] {
+		&self.owned_files
+	}
+
+	/// Every spelling that keeps its name, foreign ones included: a renamed spelling's token must
+	/// never equal one of these.
+	#[must_use]
+	pub const fn reserved(&self) -> &BTreeSet<String> {
+		&self.reserved
 	}
 }
 
@@ -221,6 +240,7 @@ struct Flow<'c> {
 	deciding_files: Vec<String>,
 	following_files: usize,
 	missing_entries: Vec<String>,
+	owned_files: Vec<String>,
 }
 
 impl<'c> Flow<'c> {
@@ -249,6 +269,7 @@ impl<'c> Flow<'c> {
 			deciding_files: Vec::new(),
 			following_files: 0,
 			missing_entries: Vec::new(),
+			owned_files: Vec::new(),
 		}
 	}
 
@@ -282,12 +303,17 @@ impl<'c> Flow<'c> {
 			self.keep(name, KeepReason::KeepList, "keep list");
 		}
 
+		for name in COMPILER_NAMES {
+			self.keep(name, KeepReason::CompilerName, "compiler");
+		}
+
 		for &file in &files {
 			if !self.is_owned_file(file) {
 				continue;
 			}
 
 			let path = normalize(file.file_name());
+			self.owned_files.push(file.file_name().to_owned());
 			if !deciding.contains(&path) {
 				self.following_files += 1;
 				continue;
@@ -306,15 +332,10 @@ impl<'c> Flow<'c> {
 		let mut kept = BTreeMap::new();
 		for (name, sites) in std::mem::take(&mut self.candidates) {
 			match self.kept.get(&name) {
-				/*
-				 * `@anchored` is an explicit claim that both sides of the boundary are this game's
-				 * own servers, so a boundary does not keep the name — it fixes the token instead.
-				 * Every other reason still does: those are code that reads the spelling itself.
-				 */
-				Some(entry) if !(entry.reason == KeepReason::Boundary && self.anchored.contains(&name)) => {
+				Some(entry) => {
 					kept.insert(name, entry.clone());
 				}
-				_ => {
+				None => {
 					renamed.insert(name, sites);
 				}
 			}
@@ -332,6 +353,12 @@ impl<'c> Flow<'c> {
 			.filter(|(name, _)| renamed.contains_key(*name))
 			.map(|(name, site)| (name.clone(), site.clone()))
 			.collect();
+		let reserved = self
+			.kept
+			.keys()
+			.filter(|name| !renamed.contains_key(*name))
+			.cloned()
+			.collect();
 
 		FlowAnalysis {
 			renamed,
@@ -341,6 +368,8 @@ impl<'c> Flow<'c> {
 			deciding_files: self.deciding_files,
 			following_files: self.following_files,
 			missing_entries: self.missing_entries,
+			owned_files: self.owned_files,
+			reserved,
 		}
 	}
 
@@ -792,7 +821,28 @@ impl<'c> Flow<'c> {
 			}
 		}
 
-		match declaration.map_or(Location::Foreign, |declaration| self.location_of_node(declaration)) {
+		/*
+		 * A signature without a declaration is a class's implicit constructor: the class decides.
+		 * Anything else without one has no declaration to own it, so it is foreign.
+		 */
+		let location = match declaration {
+			Some(declaration) => self.location_of_node(declaration),
+			None => callee
+				.filter(|_| node.kind() == Kind::NewExpression)
+				.and_then(|callee| self.checker.get_symbol_at_location(tsast::skip_downwards(callee)))
+				.map(|symbol| {
+					if symbol.flags().intersects(SymbolFlags::Alias) {
+						self.checker.get_aliased_symbol(symbol)
+					} else {
+						symbol
+					}
+				})
+				.filter(|symbol| symbol.flags().intersects(SymbolFlags::Class))
+				.and_then(|symbol| self.location_of_symbol(symbol))
+				.unwrap_or(Location::Foreign),
+		};
+
+		match location {
 			Location::Builtin => {
 				let name = declaration
 					.and_then(|declaration| declaration.name())
@@ -824,6 +874,14 @@ impl<'c> Flow<'c> {
 			}
 			Location::Owned => {
 				let Some(declaration) = declaration else {
+					/* An owned class's implicit constructor: arguments go to the inherited one. */
+					for (index, &argument) in arguments.iter().enumerate() {
+						if let Some(source) = self.argument_type(argument) {
+							let target = self.checker.get_type_at_position(signature, index);
+							self.add_edge(source, target, &site);
+						}
+					}
+
 					return;
 				};
 				let declared = self.checker.get_signature_from_declaration(declaration);
@@ -1225,6 +1283,21 @@ impl<'c> Flow<'c> {
 		false
 	}
 
+	/// Whether every declaration of a member sits in an `@anchored` declaration, or is an object
+	/// literal member spelled like one.
+	fn property_is_anchored(&self, property: P<Symbol>) -> bool {
+		let declarations = property.declarations();
+		!declarations.is_empty()
+			&& declarations.iter().all(|&declaration| {
+				has_bare_tag(declaration, "anchored")
+					|| declaration_has_tag(declaration, "anchored")
+					|| (declaration
+						.parent()
+						.is_some_and(|parent| parent.kind() == Kind::ObjectLiteralExpression)
+						&& self.anchored.contains(property.name()))
+			})
+	}
+
 	fn is_owned_type_parameter(&self, target: P<Type>) -> bool {
 		target.flags().intersects(TypeFlags::TypeParameter)
 			&& target.symbol().is_some_and(|symbol| self.symbol_is_owned(symbol))
@@ -1232,14 +1305,22 @@ impl<'c> Flow<'c> {
 
 	/// Whether the analysis reads a type's members: owned shapes and anonymous ones, never an
 	/// engine or library class, whose members are foreign and whose graph is the whole engine.
+	///
+	/// A library interface this build augments (`declare module "pkg" { interface Doc { … } }`) is
+	/// read too: its added members are this build's, and a value of it that reaches a store carries
+	/// them there.
 	fn descends_into_members(&self, target: P<Type>) -> bool {
 		if !target.flags().intersects(TypeFlags::Object) {
 			return false;
 		}
 
-		target
-			.symbol()
-			.is_none_or(|symbol| self.location_of_symbol(symbol) != Some(Location::Foreign))
+		target.symbol().is_none_or(|symbol| {
+			self.location_of_symbol(symbol) != Some(Location::Foreign)
+				|| symbol
+					.declarations()
+					.iter()
+					.any(|&declaration| self.location_of_node(declaration) == Location::Owned)
+		})
 	}
 
 	fn register(&mut self, target: P<Type>) {
@@ -1413,7 +1494,14 @@ impl<'c> Flow<'c> {
 						continue;
 					}
 
-					if self.symbol_is_owned(property) {
+					/*
+					 * `@anchored` is an explicit claim that both sides of the boundary are this game's
+					 * own servers, so a boundary does not keep its members — it fixes their tokens.
+					 * Only the anchored declaration's own members, and literals of its spellings: the
+					 * same spelling reaching a boundary through any other declaration still keeps it.
+					 */
+					let anchored = reason == KeepReason::Boundary && self.property_is_anchored(property);
+					if self.symbol_is_owned(property) && !anchored {
 						let via = via.map(|index| self.edge_sites[index].clone());
 						self.keep_via(property.name(), reason, &site, via.as_deref());
 					}
@@ -1462,6 +1550,48 @@ impl<'c> Flow<'c> {
 		}
 	}
 }
+
+/// Fields the emitter writes without a source spelling to rename: class construction and
+/// metatables, the iterator protocol, `export default`, and the runtime library's members.
+const COMPILER_NAMES: [&str; 37] = [
+	"new",
+	"constructor",
+	"__index",
+	"__newindex",
+	"__tostring",
+	"__mode",
+	"__call",
+	"__len",
+	"__eq",
+	"__lt",
+	"__le",
+	"__concat",
+	"__unm",
+	"__add",
+	"__sub",
+	"__mul",
+	"__div",
+	"__mod",
+	"__pow",
+	"__iter",
+	"next",
+	"done",
+	"value",
+	"default",
+	"Promise",
+	"TRY_BREAK",
+	"TRY_CONTINUE",
+	"TRY_RETURN",
+	"async",
+	"await",
+	"generator",
+	"getModule",
+	"import",
+	"instanceof",
+	"try",
+	"ClassName",
+	"rbxts_include",
+];
 
 /// How many sites the report keeps per spelling.
 const MAX_SITES: usize = 4;

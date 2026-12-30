@@ -529,3 +529,128 @@ fn an_entry_that_matches_no_file_is_reported() {
 		},
 	);
 }
+
+#[test]
+fn members_added_to_a_library_interface_reach_its_store() {
+	let package = r#"
+export interface Document {}
+export declare function save(document: Document): void;
+"#;
+	let manifest = r#"{ "name": "pkg", "version": "1.0.0", "types": "index.d.ts" }"#;
+	let source = r#"
+import { save, type Document } from "pkg";
+interface Preset { payload: string }
+declare module "pkg" {
+	interface Document { presets?: { latest?: Preset } }
+}
+const document: Document = { presets: { latest: { payload: "x" } } };
+save(document);
+"#;
+	analyze(
+		&[
+			("node_modules/pkg/package.json", manifest),
+			("node_modules/pkg/index.d.ts", package),
+			("src/main.ts", source),
+		],
+		|_| FlowOptions::default(),
+		|analysis| {
+			assert_kept(analysis, "presets", KeepReason::Boundary);
+			assert_kept(analysis, "payload", KeepReason::Boundary);
+		},
+	);
+}
+
+#[test]
+fn a_spread_document_written_through_a_union_slot_reaches_nested_owned_members() {
+	let package = r#"
+export interface Document {}
+export declare function save(document: Document): void;
+"#;
+	let manifest = r#"{ "name": "pkg", "version": "1.0.0", "types": "index.d.ts" }"#;
+	let builtin = r#"
+interface ReadonlyArray<T> { readonly first: T }
+"#;
+	let source = r#"
+import { save, type Document } from "pkg";
+interface Preset { ruleset: string }
+declare module "pkg" {
+	interface Document { presets?: ReadonlyArray<Preset>; club?: string }
+}
+type Write = Document | ((current: Document) => Document);
+interface Adapter { read(): Document; write(update: Write): void }
+function apply(adapter: Adapter) {
+	const current = adapter.read();
+	adapter.write({ ...current, club: "x" });
+}
+"#;
+	analyze(
+		&[
+			("node_modules/pkg/package.json", manifest),
+			("node_modules/pkg/index.d.ts", package),
+			("src/@rbxts/compiler-types/array.d.ts", builtin),
+			("src/main.ts", source),
+		],
+		|_| FlowOptions::default(),
+		|analysis| {
+			assert_kept(analysis, "presets", KeepReason::Boundary);
+			assert_kept(analysis, "ruleset", KeepReason::Boundary);
+		},
+	);
+}
+
+#[test]
+fn an_anchored_spelling_that_also_reaches_an_unanchored_store_keeps_its_name() {
+	let source = r#"
+/** @anchored */
+interface Draft { payload: string }
+interface Saved { payload: string }
+const draft: Draft = { payload: "a" };
+send(draft);
+const saved: Saved = { payload: "b" };
+send(saved);
+"#;
+	analyze(
+		&[("src/main.ts", source)],
+		|_| FlowOptions::default(),
+		|analysis| {
+			assert_kept(analysis, "payload", KeepReason::Boundary);
+			assert!(analysis.anchored().is_empty());
+		},
+	);
+}
+
+#[test]
+fn a_literal_of_an_anchored_shape_is_anchored_too() {
+	let source = r#"
+/** @anchored */
+interface Draft { lease: { owner: string } }
+function write(draft: Draft) { send(draft); }
+write({ lease: { owner: "x" } });
+"#;
+	analyze(
+		&[("src/main.ts", source)],
+		|_| FlowOptions::default(),
+		|analysis| {
+			assert_renamed(analysis, "lease");
+			assert_renamed(analysis, "owner");
+			assert!(analysis.anchored().contains("lease") && analysis.anchored().contains("owner"));
+		},
+	);
+}
+
+#[test]
+fn constructing_an_owned_class_without_a_constructor_is_not_a_boundary() {
+	let source = r#"
+class Base { greetOnce(): number { return 1; } }
+class Derived extends Base { greetTwice(): number { return this.greetOnce() * 2; } }
+new Derived().greetTwice();
+"#;
+	analyze(
+		&[("src/main.ts", source)],
+		|_| FlowOptions::default(),
+		|analysis| {
+			assert_renamed(analysis, "greetOnce");
+			assert_renamed(analysis, "greetTwice");
+		},
+	);
+}
