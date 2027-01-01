@@ -1,5 +1,19 @@
 All notable changes to sloptor are documented here.
 
+## v3.0.0-beta.4-fork.5 - Unreleased
+
+### Added
+
+- `--mangle-config` renames properties from keyed tokens. What may be renamed is decided by following
+  values across boundaries, and a field that skips the rename fails the build.
+- `@runtimeName` arguments are spelled the way the build spells members, listed library functions can
+  hand values through, and a test harness can read a renamed build's tokens.
+
+### Fixed
+
+- Renaming keeps keys held by a string index signature, string keys in a `Map` literal, and members a
+  build adds to a library's interface.
+
 ## v3.0.0-beta.4-fork.4 - Unreleased
 
 ### Added
